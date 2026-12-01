@@ -2,7 +2,9 @@
 
 #include <lua.hpp>
 #include <Windows.h>
+#include <commdlg.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <utility>
 
 namespace {
@@ -23,6 +26,7 @@ struct LuaWorld {
 
 struct ViewportEntry {
 	std::unique_ptr<RendererLibrary::D3D11Viewport> viewport;
+	bool mouseLook{};
 };
 
 std::unordered_map<lua_Integer, ViewportEntry> viewports;
@@ -105,6 +109,32 @@ RendererLibrary::CameraState readCamera(lua_State* state, int index) {
 	return camera;
 }
 
+RendererLibrary::LightState readLight(lua_State* state, int index) {
+	RendererLibrary::LightState light;
+	if (!lua_istable(state, index)) return light;
+	const int lightIndex = lua_absindex(state, index);
+	double originDefaults[3] = {light.position[0], light.position[1], light.position[2]};
+	double origin[3]{};
+	readCameraVector(state, lightIndex, "origin", originDefaults, origin);
+	double endpointDefaults[3] = {light.endpoint[0], light.endpoint[1], light.endpoint[2]};
+	double endpoint[3]{};
+	readCameraVector(state, lightIndex, "endpoint", endpointDefaults, endpoint);
+	double colorDefaults[3] = {light.color[0], light.color[1], light.color[2]};
+	double color[3]{};
+	readCameraVector(state, lightIndex, "color", colorDefaults, color);
+	for (int component = 0; component < 3; ++component) {
+		light.position[component] = static_cast<float>(origin[component]);
+		light.endpoint[component] = static_cast<float>(endpoint[component]);
+		light.color[component] = static_cast<float>(color[component]);
+	}
+	lua_getfield(state, lightIndex, "radiantIntensity");
+	if (!lua_isnil(state, -1)) {
+		light.radiantIntensity = static_cast<float>(luaL_checknumber(state, -1));
+	}
+	lua_pop(state, 1);
+	return light;
+}
+
 int createWorld(lua_State* state) {
 	auto* world = static_cast<LuaWorld*>(lua_newuserdata(state, sizeof(LuaWorld)));
 	new (world) LuaWorld{};
@@ -169,6 +199,59 @@ int getMeshStats(lua_State* state) {
 	lua_setfield(state, -2, "vertices");
 	lua_pushinteger(state, static_cast<lua_Integer>(mesh->indexCount()));
 	lua_setfield(state, -2, "indices");
+	return 1;
+}
+
+int selectScreenRect(lua_State* state) {
+	auto* world = checkWorld(state, 1);
+	const auto camera = readCamera(state, 2);
+	const double width = luaL_checknumber(state, 3);
+	const double height = luaL_checknumber(state, 4);
+	const double voxelScale = luaL_checknumber(state, 5);
+	const double left = std::min(luaL_checknumber(state, 6), luaL_checknumber(state, 8));
+	const double top = std::min(luaL_checknumber(state, 7), luaL_checknumber(state, 9));
+	const double rightEdge = std::max(luaL_checknumber(state, 6), luaL_checknumber(state, 8));
+	const double bottom = std::max(luaL_checknumber(state, 7), luaL_checknumber(state, 9));
+	luaL_argcheck(state, std::isfinite(width) && width > 0, 3, "viewport width must be positive and finite");
+	luaL_argcheck(state, std::isfinite(height) && height > 0, 4, "viewport height must be positive and finite");
+	luaL_argcheck(state, std::isfinite(voxelScale) && voxelScale > 0, 5, "voxel scale must be positive and finite");
+	const double yaw = camera.yaw;
+	const double pitch = camera.pitch;
+	const double sy = std::sin(yaw), cy = std::cos(yaw);
+	const double sp = std::sin(pitch), cp = std::cos(pitch);
+	const double tangent = std::tan(camera.fieldOfView * 0.008726646259971648);
+	const double aspect = width / height;
+	const double cameraX = camera.position[0], cameraY = camera.position[1], cameraZ = camera.position[2];
+	lua_newtable(state);
+	int selected = 0;
+	for (const auto& entry : world->value.chunks()) {
+		const auto& key = entry.first;
+		const auto& chunk = entry.second;
+		for (int z = 0; z < RendererLibrary::ChunkSize; ++z) {
+			for (int y = 0; y < RendererLibrary::ChunkSize; ++y) {
+				for (int x = 0; x < RendererLibrary::ChunkSize; ++x) {
+					const int local = x + RendererLibrary::ChunkSize * (y + RendererLibrary::ChunkSize * z);
+					if ((chunk.occupancy[local / 64] & (std::uint64_t{1} << (local % 64))) == 0) continue;
+					const double wx = (key.x * RendererLibrary::ChunkSize + x + 0.5) * voxelScale - cameraX;
+					const double wy = (key.y * RendererLibrary::ChunkSize + y + 0.5) * voxelScale - cameraY;
+					const double wz = (key.z * RendererLibrary::ChunkSize + z + 0.5) * voxelScale - cameraZ;
+					const double depth = wx * sy * cp + wy * sp + wz * cy * cp;
+					if (depth <= 1.0e-6) continue;
+					const double viewX = wx * cy - wz * sy;
+					const double viewY = -wx * sy * sp + wy * cp - wz * cy * sp;
+					const double screenX = (viewX / (depth * tangent * aspect) + 1.0) * width * 0.5;
+					const double screenY = (1.0 - viewY / (depth * tangent)) * height * 0.5;
+					if (screenX < left || screenX > rightEdge || screenY < top || screenY > bottom) continue;
+					lua_createtable(state, 0, 4);
+					lua_pushinteger(state, key.x * RendererLibrary::ChunkSize + x); lua_setfield(state, -2, "x");
+					lua_pushinteger(state, key.y * RendererLibrary::ChunkSize + y); lua_setfield(state, -2, "y");
+					lua_pushinteger(state, key.z * RendererLibrary::ChunkSize + z); lua_setfield(state, -2, "z");
+					lua_pushinteger(state, chunk.blocks[local]); lua_setfield(state, -2, "material");
+					lua_rawseti(state, -2, ++selected);
+				}
+			}
+		}
+	}
 	return 1;
 }
 
@@ -246,6 +329,48 @@ ViewportEntry& checkViewport(lua_State* state, int index) {
 	return found->second;
 }
 
+int raiseWindow(lua_State* state) {
+	const auto rawHandle = static_cast<std::uintptr_t>(luaL_checkinteger(state, 1));
+	const HWND window = reinterpret_cast<HWND>(rawHandle);
+	luaL_argcheck(state, window != nullptr && IsWindow(window), 1,
+		"expected a valid native Windows handle");
+	const BOOL raised = SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+	lua_pushboolean(state, raised != FALSE);
+	return 1;
+}
+
+int openModelFile(lua_State* state) {
+	std::vector<wchar_t> path(32768, L'\0');
+	OPENFILENAMEW dialog{};
+	dialog.lStructSize = sizeof(dialog);
+	dialog.hwndOwner = GetActiveWindow();
+	dialog.lpstrFilter = L"GLB model (*.glb)\0*.glb\0All files (*.*)\0*.*\0\0";
+	dialog.lpstrFile = path.data();
+	dialog.nMaxFile = static_cast<DWORD>(path.size());
+	dialog.lpstrTitle = L"Load voxel model";
+	dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+	if (!GetOpenFileNameW(&dialog)) {
+		const DWORD error = CommDlgExtendedError();
+		if (error == 0) {
+			lua_pushnil(state);
+			return 1;
+		}
+		return luaL_error(state, "Model file dialog failed (common-dialog error 0x%08lx)",
+			static_cast<unsigned long>(error));
+	}
+	const int utf8Length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+		path.data(), -1, nullptr, 0, nullptr, nullptr);
+	if (utf8Length <= 1) return luaL_error(state, "Could not convert selected model path to UTF-8");
+	std::string utf8(static_cast<std::size_t>(utf8Length), '\0');
+	const int converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+		path.data(), -1, utf8.data(), utf8Length, nullptr, nullptr);
+	if (converted != utf8Length) return luaL_error(state, "Could not convert selected model path to UTF-8");
+	utf8.resize(static_cast<std::size_t>(utf8Length - 1));
+	lua_pushlstring(state, utf8.data(), utf8.size());
+	return 1;
+}
+
 int resizeViewport(lua_State* state) {
 	auto& viewport = checkViewport(state, 1);
 	std::string error;
@@ -256,21 +381,121 @@ int resizeViewport(lua_State* state) {
 	return 0;
 }
 
+void releaseMouseLook(ViewportEntry& viewport) {
+	const HWND window = viewport.viewport->windowHandle();
+	const bool ownsCapture = GetCapture() == window;
+	if (ownsCapture) ReleaseCapture();
+	if (viewport.mouseLook || ownsCapture) {
+		ClipCursor(nullptr);
+		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+	}
+	viewport.mouseLook = false;
+}
+
 int destroyViewport(lua_State* state) {
 	const lua_Integer id = luaL_checkinteger(state, 1);
-	viewports.erase(id);
+	const auto found = viewports.find(id);
+	if (found != viewports.end()) {
+		releaseMouseLook(found->second);
+		viewports.erase(found);
+	}
 	return 0;
+}
+
+int viewportInput(lua_State* state) {
+	auto& viewport = checkViewport(state, 1);
+	const HWND window = viewport.viewport->windowHandle();
+	const bool rightButtonDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+	const bool focused = GetFocus() == window || GetCapture() == window;
+	RECT client{};
+	POINT pointer{};
+	const bool pointerOverViewport = GetCursorPos(&pointer)
+		&& ScreenToClient(window, &pointer)
+		&& GetClientRect(window, &client)
+		&& PtInRect(&client, pointer);
+	bool startedMouseLook = false;
+	if (rightButtonDown && focused && pointerOverViewport && !viewport.mouseLook) {
+		SetCapture(window);
+		if (GetCapture() == window) {
+			viewport.mouseLook = true;
+			startedMouseLook = true;
+		}
+		if (viewport.mouseLook && GetClientRect(window, &client)) {
+			POINT topLeft{client.left, client.top};
+			POINT bottomRight{client.right, client.bottom};
+			ClientToScreen(window, &topLeft);
+			ClientToScreen(window, &bottomRight);
+			RECT screen{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+			ClipCursor(&screen);
+		}
+	}
+	if (!rightButtonDown || (viewport.mouseLook && GetCapture() != window)) {
+		releaseMouseLook(viewport);
+	}
+
+	POINT cursor{};
+	long mouseX = 0;
+	long mouseY = 0;
+	if (viewport.mouseLook && GetClientRect(window, &client)) {
+		POINT center{(client.right - client.left) / 2,
+			(client.bottom - client.top) / 2};
+		POINT screenCenter = center;
+		if (ClientToScreen(window, &screenCenter)) {
+			if (startedMouseLook) {
+				SetCursorPos(screenCenter.x, screenCenter.y);
+			} else if (GetCursorPos(&cursor) && ScreenToClient(window, &cursor)) {
+				mouseX = cursor.x - center.x;
+				mouseY = cursor.y - center.y;
+				SetCursorPos(screenCenter.x, screenCenter.y);
+			}
+		}
+	}
+
+	const bool keyboardActive = focused && IsWindowVisible(window);
+	RECT viewportRect{};
+	GetClientRect(window, &viewportRect);
+	const bool leftButtonDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0
+		&& GetCapture() != window && pointerOverViewport;
+	if (GetCursorPos(&pointer)) ScreenToClient(window, &pointer);
+	lua_createtable(state, 0, 14);
+	lua_pushboolean(state, keyboardActive); lua_setfield(state, -2, "active");
+	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('W') & 0x8000)); lua_setfield(state, -2, "forward");
+	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('S') & 0x8000)); lua_setfield(state, -2, "backward");
+	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('A') & 0x8000)); lua_setfield(state, -2, "left");
+	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('D') & 0x8000)); lua_setfield(state, -2, "right");
+	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('E') & 0x8000)); lua_setfield(state, -2, "up");
+	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('Q') & 0x8000)); lua_setfield(state, -2, "down");
+	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState(VK_SHIFT) & 0x8000)); lua_setfield(state, -2, "fast");
+	lua_pushinteger(state, mouseX); lua_setfield(state, -2, "mouseX");
+	lua_pushinteger(state, mouseY); lua_setfield(state, -2, "mouseY");
+	lua_pushboolean(state, leftButtonDown); lua_setfield(state, -2, "leftDown");
+	lua_pushinteger(state, pointer.x); lua_setfield(state, -2, "pointerX");
+	lua_pushinteger(state, pointer.y); lua_setfield(state, -2, "pointerY");
+	lua_pushinteger(state, viewportRect.right - viewportRect.left); lua_setfield(state, -2, "width");
+	lua_pushinteger(state, viewportRect.bottom - viewportRect.top); lua_setfield(state, -2, "height");
+	return 1;
 }
 
 int renderViewport(lua_State* state) {
 	auto& viewport = checkViewport(state, 1);
 	auto* world = checkWorld(state, 2);
 	const auto camera = readCamera(state, 3);
+	const auto light = readLight(state, 4);
+	const float voxelScale = static_cast<float>(luaL_optnumber(state, 5, 0.4));
+	const lua_Integer rebuildBudget = luaL_optinteger(state, 6, 2);
+	luaL_argcheck(state, rebuildBudget >= 0, 6, "mesh rebuild budget must be non-negative");
+	const bool wireframe = lua_toboolean(state, 7) != 0;
+	double framesPerSecond = 0.0;
+	double frameTimeMilliseconds = 0.0;
 	std::string error;
-	if (!viewport.viewport->render(world->value, camera, error)) {
+	if (!viewport.viewport->render(world->value, camera, light, voxelScale,
+		static_cast<std::size_t>(rebuildBudget), wireframe, framesPerSecond,
+		frameTimeMilliseconds, error)) {
 		return luaL_error(state, "%s", error.c_str());
 	}
-	return 0;
+	lua_pushnumber(state, framesPerSecond);
+	lua_pushnumber(state, frameTimeMilliseconds);
+	return 2;
 }
 
 int compileShaders(lua_State* state) {
@@ -303,14 +528,18 @@ const luaL_Reg worldMethods[] = {
 	{"getChunkCount", getChunkCount},
 	{"getMeshStats", getMeshStats},
 	{"castRay", castRay},
+	{"selectScreenRect", selectScreenRect},
 	{nullptr, nullptr}
 };
 
 const luaL_Reg moduleFunctions[] = {
 	{"createWorld", createWorld},
+	{"raiseWindow", raiseWindow},
+	{"openModelFile", openModelFile},
 	{"createViewport", createViewport},
 	{"resizeViewport", resizeViewport},
 	{"destroyViewport", destroyViewport},
+	{"viewportInput", viewportInput},
 	{"renderViewport", renderViewport},
 	{"compileShaders", compileShaders},
 	{"takeShaderMessage", takeShaderMessage},
@@ -338,3 +567,4 @@ extern "C" __declspec(dllexport) int luaopen_RendererLibrary_NativeD3D11(lua_Sta
 extern "C" __declspec(dllexport) long long RendererLibrary_WindowHandleValue(HWND window) {
 	return static_cast<long long>(reinterpret_cast<std::uintptr_t>(window));
 }
+

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -54,8 +55,12 @@ struct GpuBatch {
 };
 
 struct alignas(16) ViewConstants {
-	XMFLOAT4X4 viewProjection;
+	XMFLOAT4X4 worldViewProjection;
+	XMFLOAT4X4 world;
 	XMFLOAT4 materialColor;
+	XMFLOAT4 lightPositionIntensity;
+	XMFLOAT4 lightColor;
+	XMFLOAT4 viewportParams;
 };
 
 std::string hresultMessage(const char* operation, HRESULT result) {
@@ -77,12 +82,39 @@ HMODULE viewportModule() {
 
 LRESULT CALLBACK viewportWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
 	auto* viewport = reinterpret_cast<D3D11Viewport*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-	if (message == WM_NCCREATE) {
+	if (message == WM_ERASEBKGND) {
+		return 1;
+	} else if (message == WM_PAINT) {
+		PAINTSTRUCT paint{};
+		BeginPaint(window, &paint);
+		EndPaint(window, &paint);
+		return 0;
+	} else if (message == WM_NCCREATE) {
 		const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
 		SetWindowLongPtrW(window, GWLP_USERDATA,
 			reinterpret_cast<LONG_PTR>(create->lpCreateParams));
-	} else if (message == WM_LBUTTONDOWN) {
+	} else if (message == WM_RBUTTONUP && GetCapture() == window) {
+		ClipCursor(nullptr);
+		ReleaseCapture();
+		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+	} else if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN) {
 		SetFocus(window);
+	} else if (message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT
+		&& GetCapture() == window) {
+		if ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
+			SetCursor(nullptr);
+			return TRUE;
+		}
+		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+		return TRUE;
+	} else if (message == WM_CAPTURECHANGED && viewport != nullptr) {
+		ClipCursor(nullptr);
+		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+	} else if (message == WM_KILLFOCUS && viewport != nullptr
+		&& GetCapture() == window) {
+		ClipCursor(nullptr);
+		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+		ReleaseCapture();
 	} else if (message == WM_SIZE && viewport != nullptr) {
 		std::string error;
 		viewport->handleResize(LOWORD(lParam), HIWORD(lParam), error);
@@ -123,26 +155,21 @@ bool registerViewportClass(std::string& error) {
 	return registered;
 }
 
-std::array<float, 4> materialColor(std::uint16_t material) {
-	std::uint32_t value = static_cast<std::uint32_t>(material) * 0x9e3779b9u;
-	value ^= value >> 16;
-	const float r = 0.3f + static_cast<float>((value >> 0) & 0xffu) / 364.0f;
-	const float g = 0.3f + static_cast<float>((value >> 8) & 0xffu) / 364.0f;
-	const float b = 0.3f + static_cast<float>((value >> 16) & 0xffu) / 364.0f;
-	return {r, g, b, 1.0f};
+std::array<float, 4> materialColor(std::uint16_t) {
+	return {0.8f, 0.8f, 0.8f, 1.0f};
 }
 
-int selectLod(const ChunkKey& key, const CameraState& camera) {
-	const float centerX = static_cast<float>(key.x * ChunkSize + ChunkSize / 2);
-	const float centerY = static_cast<float>(key.y * ChunkSize + ChunkSize / 2);
-	const float centerZ = static_cast<float>(key.z * ChunkSize + ChunkSize / 2);
+int selectLod(const ChunkKey& key, const CameraState& camera, float voxelScale) {
+	const float centerX = static_cast<float>(key.x * ChunkSize + ChunkSize / 2) * voxelScale;
+	const float centerY = static_cast<float>(key.y * ChunkSize + ChunkSize / 2) * voxelScale;
+	const float centerZ = static_cast<float>(key.z * ChunkSize + ChunkSize / 2) * voxelScale;
 	const float dx = centerX - camera.position[0];
 	const float dy = centerY - camera.position[1];
 	const float dz = centerZ - camera.position[2];
 	const float distanceSquared = dx * dx + dy * dy + dz * dz;
-	if (distanceSquared > 192.0f * 192.0f) return 3;
-	if (distanceSquared > 96.0f * 96.0f) return 2;
-	if (distanceSquared > 48.0f * 48.0f) return 1;
+	if (distanceSquared > 76.8f * 76.8f) return 3;
+	if (distanceSquared > 38.4f * 38.4f) return 2;
+	if (distanceSquared > 19.2f * 19.2f) return 1;
 	return 0;
 }
 
@@ -165,9 +192,13 @@ struct D3D11Viewport::Impl {
 	ComPtr<ID3D11InputLayout> inputLayout;
 	ComPtr<ID3D11Buffer> constants;
 	ComPtr<ID3D11RasterizerState> rasterizer;
+	ComPtr<ID3D11DepthStencilState> depthStencil;
 	std::unordered_map<GpuKey, GpuBatch, GpuKeyHash> gpuMeshes;
 	std::string shaderMessage;
+	double smoothedFrameTimeMilliseconds{};
 	bool spaceDown{};
+	ComPtr<ID3D11RasterizerState> wireframeRasterizer;
+	ComPtr<ID3D11GeometryShader> geometryShader;
 
 	~Impl() {
 		if (window != nullptr && IsWindow(window)) {
@@ -204,26 +235,40 @@ std::unique_ptr<D3D11Viewport> D3D11Viewport::create(HWND parent, int width, int
 	swapDesc.BufferDesc.Width = static_cast<UINT>(impl->width);
 	swapDesc.BufferDesc.Height = static_cast<UINT>(impl->height);
 	swapDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	swapDesc.BufferDesc.RefreshRate.Numerator = 60;
-	swapDesc.BufferDesc.RefreshRate.Denominator = 1;
+	swapDesc.BufferDesc.RefreshRate.Numerator = 0;
+	swapDesc.BufferDesc.RefreshRate.Denominator = 0;
 	swapDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 	swapDesc.OutputWindow = impl->window;
 	swapDesc.SampleDesc.Count = 1;
 	swapDesc.Windowed = TRUE;
-	swapDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+	swapDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 
 	D3D_FEATURE_LEVEL featureLevel{};
 	constexpr D3D_FEATURE_LEVEL featureLevels[] = {D3D_FEATURE_LEVEL_11_1,
 		D3D_FEATURE_LEVEL_11_0};
-	HRESULT result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
-		nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, featureLevels,
-		static_cast<UINT>(std::size(featureLevels)), D3D11_SDK_VERSION, &swapDesc,
-		&impl->swapChain, &impl->device, &featureLevel, &impl->context);
-	if (result == E_INVALIDARG) {
-		result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
-			nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &featureLevels[1], 1,
-			D3D11_SDK_VERSION, &swapDesc, &impl->swapChain, &impl->device,
-			&featureLevel, &impl->context);
+	const auto createDeviceAndSwapChain = [&](DXGI_SWAP_CHAIN_DESC& description) {
+		HRESULT result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
+			nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, featureLevels,
+			static_cast<UINT>(std::size(featureLevels)), D3D11_SDK_VERSION, &description,
+			&impl->swapChain, &impl->device, &featureLevel, &impl->context);
+		if (result == E_INVALIDARG) {
+			result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
+				nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &featureLevels[1], 1,
+				D3D11_SDK_VERSION, &description, &impl->swapChain, &impl->device,
+				&featureLevel, &impl->context);
+		}
+		return result;
+	};
+	HRESULT result = createDeviceAndSwapChain(swapDesc);
+	if (FAILED(result) && (result == E_INVALIDARG || result == DXGI_ERROR_UNSUPPORTED
+		|| result == DXGI_ERROR_INVALID_CALL)) {
+		impl->swapChain.Reset();
+		impl->context.Reset();
+		impl->device.Reset();
+		swapDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+		swapDesc.BufferDesc.RefreshRate.Numerator = 60;
+		swapDesc.BufferDesc.RefreshRate.Denominator = 1;
+		result = createDeviceAndSwapChain(swapDesc);
 	}
 	if (FAILED(result)) {
 		error = hresultMessage("D3D11CreateDeviceAndSwapChain", result);
@@ -244,6 +289,10 @@ std::unique_ptr<D3D11Viewport> D3D11Viewport::create(HWND parent, int width, int
 }
 
 D3D11Viewport::~D3D11Viewport() { destroy(); }
+
+HWND D3D11Viewport::windowHandle() const noexcept {
+	return impl_ ? impl_->window : nullptr;
+}
 
 bool D3D11Viewport::resize(int width, int height, std::string& error) {
 	if (!impl_ || impl_->window == nullptr) {
@@ -350,9 +399,20 @@ bool D3D11Viewport::compileShaders(std::string& error) {
 			: hresultMessage("Compile pixel shader", result);
 		return false;
 	}
+	diagnostics.Reset();
+	ComPtr<ID3DBlob> geometryCode;
+	result = D3DCompileFromFile(impl_->shaderPath.c_str(), nullptr,
+		D3D_COMPILE_STANDARD_FILE_INCLUDE, "GSMain", "gs_5_0", flags, 0,
+		&geometryCode, &diagnostics);
+	if (FAILED(result)) {
+		error = diagnostics ? static_cast<const char*>(diagnostics->GetBufferPointer())
+			: hresultMessage("Compile wireframe geometry shader", result);
+		return false;
+	}
 
 	ComPtr<ID3D11VertexShader> vertexShader;
 	ComPtr<ID3D11PixelShader> pixelShader;
+	ComPtr<ID3D11GeometryShader> geometryShader;
 	ComPtr<ID3D11InputLayout> inputLayout;
 	result = impl_->device->CreateVertexShader(vertexCode->GetBufferPointer(),
 		vertexCode->GetBufferSize(), nullptr, &vertexShader);
@@ -364,6 +424,12 @@ bool D3D11Viewport::compileShaders(std::string& error) {
 		pixelCode->GetBufferSize(), nullptr, &pixelShader);
 	if (FAILED(result)) {
 		error = hresultMessage("CreatePixelShader", result);
+		return false;
+	}
+	result = impl_->device->CreateGeometryShader(geometryCode->GetBufferPointer(),
+		geometryCode->GetBufferSize(), nullptr, &geometryShader);
+	if (FAILED(result)) {
+		error = hresultMessage("CreateGeometryShader", result);
 		return false;
 	}
 	constexpr D3D11_INPUT_ELEMENT_DESC elements[] = {
@@ -399,10 +465,26 @@ bool D3D11Viewport::compileShaders(std::string& error) {
 			error = hresultMessage("CreateRasterizerState", result);
 			return false;
 		}
+		rasterDesc.FillMode = D3D11_FILL_WIREFRAME;
+		result = impl_->device->CreateRasterizerState(&rasterDesc, &impl_->wireframeRasterizer);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateRasterizerState(wireframe)", result);
+			return false;
+		}
+		D3D11_DEPTH_STENCIL_DESC depthDesc{};
+		depthDesc.DepthEnable = TRUE;
+		depthDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+		depthDesc.DepthFunc = D3D11_COMPARISON_LESS;
+		result = impl_->device->CreateDepthStencilState(&depthDesc, &impl_->depthStencil);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateDepthStencilState", result);
+			return false;
+		}
 	}
 
 	impl_->vertexShader = std::move(vertexShader);
 	impl_->pixelShader = std::move(pixelShader);
+	impl_->geometryShader = std::move(geometryShader);
 	impl_->inputLayout = std::move(inputLayout);
 	return true;
 }
@@ -494,8 +576,15 @@ std::string D3D11Viewport::takeShaderMessage() {
 }
 
 bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
+	const LightState& light, float globalVoxelGridScale, std::size_t meshRebuildBudget,
+	bool wireframe, double& framesPerSecond, double& frameTimeMilliseconds,
 	std::string& error) {
 	if (!impl_) return true;
+	const auto frameStart = std::chrono::steady_clock::now();
+	if (!std::isfinite(globalVoxelGridScale) || globalVoxelGridScale <= 0.0f) {
+		error = "globalVoxelGridScale must be positive and finite";
+		return false;
+	}
 	const bool spaceDown = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
 	if (!spaceDown) {
 		impl_->spaceDown = false;
@@ -518,19 +607,24 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		}
 	}
 	if (!impl_->renderTarget) return true;
-	world.rebuildDirtyMeshes(2);
+	world.rebuildDirtyMeshes(meshRebuildBudget);
 	const float clearColor[] = {0.07f, 0.08f, 0.1f, 1.0f};
 	impl_->context->ClearRenderTargetView(impl_->renderTarget.Get(), clearColor);
 	impl_->context->ClearDepthStencilView(impl_->depthView.Get(),
 		D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
 	impl_->context->OMSetRenderTargets(1, impl_->renderTarget.GetAddressOf(),
 		impl_->depthView.Get());
-	impl_->context->RSSetState(impl_->rasterizer.Get());
+	impl_->context->OMSetDepthStencilState(impl_->depthStencil.Get(), 0);
+	impl_->context->RSSetState(wireframe ? impl_->wireframeRasterizer.Get()
+		: impl_->rasterizer.Get());
 	impl_->context->IASetInputLayout(impl_->inputLayout.Get());
 	impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 	impl_->context->VSSetShader(impl_->vertexShader.Get(), nullptr, 0);
 	impl_->context->PSSetShader(impl_->pixelShader.Get(), nullptr, 0);
+	impl_->context->GSSetShader(wireframe ? impl_->geometryShader.Get() : nullptr,
+		nullptr, 0);
 	impl_->context->VSSetConstantBuffers(0, 1, impl_->constants.GetAddressOf());
+	impl_->context->GSSetConstantBuffers(0, 1, impl_->constants.GetAddressOf());
 	impl_->context->PSSetConstantBuffers(0, 1, impl_->constants.GetAddressOf());
 
 	const float yaw = camera.yaw;
@@ -547,19 +641,29 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	const XMMATRIX projection = XMMatrixPerspectiveFovLH(fov, aspect, 0.05f, 4096.0f);
 	const XMMATRIX viewProjection = view * projection;
 
-	for (const auto& [chunkKey, chunk] : world.chunks()) {
-		if (chunk.dirty) continue;
-		const int lod = selectLod(chunkKey, camera);
+	for (const auto& chunkKey : world.mortonOrderedChunkKeys()) {
+		const auto chunkEntry = world.chunks().find(chunkKey);
+		if (chunkEntry == world.chunks().end()) continue;
+		const auto& chunk = chunkEntry->second;
+		if (chunk.dirty && chunk.meshRevision == 0) continue;
+		const int lod = selectLod(chunkKey, camera, globalVoxelGridScale);
 		const Mesh& mesh = chunk.lodMeshes[static_cast<std::size_t>(lod)];
 		if (mesh.indexCount() == 0) continue;
 
-		XMMATRIX worldMatrix = XMMatrixTranslation(
-			static_cast<float>(chunkKey.x * ChunkSize),
-			static_cast<float>(chunkKey.y * ChunkSize),
-			static_cast<float>(chunkKey.z * ChunkSize));
+		const XMMATRIX worldMatrix = XMMatrixScaling(globalVoxelGridScale,
+			globalVoxelGridScale, globalVoxelGridScale) * XMMatrixTranslation(
+				static_cast<float>(chunkKey.x * ChunkSize) * globalVoxelGridScale,
+				static_cast<float>(chunkKey.y * ChunkSize) * globalVoxelGridScale,
+				static_cast<float>(chunkKey.z * ChunkSize) * globalVoxelGridScale);
 		ViewConstants constants{};
-		XMStoreFloat4x4(&constants.viewProjection,
+		XMStoreFloat4x4(&constants.worldViewProjection,
 			XMMatrixTranspose(worldMatrix * viewProjection));
+		XMStoreFloat4x4(&constants.world, XMMatrixTranspose(worldMatrix));
+		constants.lightPositionIntensity = {light.position[0], light.position[1],
+			light.position[2], light.radiantIntensity};
+		constants.lightColor = {light.color[0], light.color[1], light.color[2], 1.0f};
+		constants.viewportParams = {static_cast<float>(impl_->width),
+			static_cast<float>(impl_->height), 4.0f, 0.0f};
 
 		for (const auto& batch : mesh.batches) {
 			if (batch.indices.empty() || batch.vertices.empty()) continue;
@@ -595,7 +699,9 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 			}
 
 			const auto color = materialColor(batch.material);
-			constants.materialColor = {color[0], color[1], color[2], color[3]};
+			constants.materialColor = wireframe
+				? XMFLOAT4{1.0f, 0.62f, 0.12f, 1.0f}
+				: XMFLOAT4{color[0], color[1], color[2], color[3]};
 			impl_->context->UpdateSubresource(impl_->constants.Get(), 0, nullptr,
 				&constants, 0, 0);
 			const UINT stride = sizeof(Vertex);
@@ -621,6 +727,16 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		error = hresultMessage("IDXGISwapChain::Present", presentResult);
 		return false;
 	}
+	const auto frameEnd = std::chrono::steady_clock::now();
+	const double measuredMilliseconds = std::chrono::duration<double, std::milli>(
+		frameEnd - frameStart).count();
+	if (std::isfinite(measuredMilliseconds) && measuredMilliseconds > 0.0) {
+		impl_->smoothedFrameTimeMilliseconds = impl_->smoothedFrameTimeMilliseconds == 0.0
+			? measuredMilliseconds
+			: impl_->smoothedFrameTimeMilliseconds * 0.9 + measuredMilliseconds * 0.1;
+	}
+	frameTimeMilliseconds = impl_->smoothedFrameTimeMilliseconds;
+	framesPerSecond = frameTimeMilliseconds > 0.0 ? 1000.0 / frameTimeMilliseconds : 0.0;
 	return true;
 }
 
@@ -635,8 +751,11 @@ void D3D11Viewport::destroy() noexcept {
 	impl_->inputLayout.Reset();
 	impl_->vertexShader.Reset();
 	impl_->pixelShader.Reset();
+	impl_->geometryShader.Reset();
+	impl_->wireframeRasterizer.Reset();
 	impl_->constants.Reset();
 	impl_->rasterizer.Reset();
+	impl_->depthStencil.Reset();
 	if (impl_->window != nullptr && IsWindow(impl_->window)) {
 		DestroyWindow(impl_->window);
 		impl_->window = nullptr;

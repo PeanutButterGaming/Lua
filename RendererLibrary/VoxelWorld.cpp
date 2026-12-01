@@ -1,4 +1,5 @@
 #include "VoxelWorld.h"
+#include "Morton.h"
 
 #include <algorithm>
 #include <cmath>
@@ -122,6 +123,10 @@ std::size_t ChunkKeyHash::operator()(const ChunkKey& key) const noexcept {
 		value ^= value >> 31;
 		return value;
 	};
+	std::uint64_t mortonCode = 0;
+	if (Morton3D::tryEncode(key.x, key.y, key.z, mortonCode)) {
+		return static_cast<std::size_t>(mix(mortonCode));
+	}
 	return static_cast<std::size_t>(mix(static_cast<std::uint64_t>(key.x))
 		^ (mix(static_cast<std::uint64_t>(key.y)) << 1)
 		^ (mix(static_cast<std::uint64_t>(key.z)) >> 1));
@@ -149,7 +154,11 @@ std::uint16_t VoxelWorld::getBlock(std::int64_t x, std::int64_t y, std::int64_t 
 	const int lx = static_cast<int>(x - key.x * ChunkSize);
 	const int ly = static_cast<int>(y - key.y * ChunkSize);
 	const int lz = static_cast<int>(z - key.z * ChunkSize);
-	return found->second.blocks[blockIndex(lx, ly, lz)];
+	const auto index = blockIndex(lx, ly, lz);
+	if ((found->second.occupancy[index / 64] & (std::uint64_t{1} << (index % 64))) == 0) {
+		return 0;
+	}
+	return found->second.blocks[index];
 }
 
 void VoxelWorld::markDirty(Chunk* chunk) {
@@ -192,16 +201,24 @@ bool VoxelWorld::setBlock(std::int64_t x, std::int64_t y, std::int64_t z, std::u
 		Chunk chunk{};
 		chunk.key = key;
 		found = chunks_.emplace(key, std::move(chunk)).first;
+		mortonOrderDirty_ = true;
 	}
 
 	const int lx = static_cast<int>(x - key.x * ChunkSize);
 	const int ly = static_cast<int>(y - key.y * ChunkSize);
 	const int lz = static_cast<int>(z - key.z * ChunkSize);
 	auto& chunk = found->second;
-	auto& block = chunk.blocks[blockIndex(lx, ly, lz)];
+	const auto index = blockIndex(lx, ly, lz);
+	auto& block = chunk.blocks[index];
 	if (block == material) return false;
-	if (block == 0 && material != 0) ++chunk.blockCount;
-	if (block != 0 && material == 0) --chunk.blockCount;
+	if (block == 0 && material != 0) {
+		++chunk.blockCount;
+		chunk.occupancy[index / 64] |= std::uint64_t{1} << (index % 64);
+	}
+	if (block != 0 && material == 0) {
+		--chunk.blockCount;
+		chunk.occupancy[index / 64] &= ~(std::uint64_t{1} << (index % 64));
+	}
 	block = material;
 	++chunk.revision;
 	++revision_;
@@ -209,6 +226,7 @@ bool VoxelWorld::setBlock(std::int64_t x, std::int64_t y, std::int64_t z, std::u
 
 	if (chunk.blockCount == 0) {
 		chunks_.erase(found);
+		mortonOrderDirty_ = true;
 	} else {
 		markDirty(&chunk);
 	}
@@ -347,6 +365,28 @@ std::size_t VoxelWorld::chunkCount() const noexcept { return chunks_.size(); }
 
 const std::unordered_map<ChunkKey, Chunk, ChunkKeyHash>& VoxelWorld::chunks() const noexcept {
 	return chunks_;
+}
+
+const std::vector<ChunkKey>& VoxelWorld::mortonOrderedChunkKeys() const {
+	if (mortonOrderDirty_) {
+		mortonOrderedChunkKeys_.clear();
+		mortonOrderedChunkKeys_.reserve(chunks_.size());
+		for (const auto& entry : chunks_) mortonOrderedChunkKeys_.push_back(entry.first);
+		std::sort(mortonOrderedChunkKeys_.begin(), mortonOrderedChunkKeys_.end(),
+			[](const ChunkKey& left, const ChunkKey& right) {
+				std::uint64_t leftCode = 0;
+				std::uint64_t rightCode = 0;
+				const bool leftEncodable = Morton3D::tryEncode(left.x, left.y, left.z, leftCode);
+				const bool rightEncodable = Morton3D::tryEncode(right.x, right.y, right.z, rightCode);
+				if (leftEncodable != rightEncodable) return leftEncodable;
+				if (leftEncodable && leftCode != rightCode) return leftCode < rightCode;
+				if (left.x != right.x) return left.x < right.x;
+				if (left.y != right.y) return left.y < right.y;
+				return left.z < right.z;
+			});
+		mortonOrderDirty_ = false;
+	}
+	return mortonOrderedChunkKeys_;
 }
 
 const Mesh* VoxelWorld::getMesh(const ChunkKey& key, int lod) const noexcept {

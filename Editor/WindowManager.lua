@@ -14,6 +14,8 @@ local pending = {}
 local mainWindow
 local layoutDirty = true
 local shuttingDown = false
+local raiseWindow
+local activeDockedPanel
 
 local function findWindow(id)
     return windows[id] or firstWindowByType[id]
@@ -64,6 +66,35 @@ end
 
 function WindowManager.requestLayout()
     layoutDirty = true
+end
+
+function WindowManager.setRaiseWindow(callback)
+    assert(callback == nil or type(callback) == "function",
+        "Window raise callback must be a function or nil")
+    raiseWindow = callback
+end
+
+local function raiseDockedPanel(instance)
+    if not raiseWindow or not instance.docked then
+        return
+    end
+    raiseWindow(instance.panel)
+end
+
+local function raiseActiveDockedPanel()
+    local instance = activeDockedPanel and windows[activeDockedPanel]
+    if not instance or not instance.visible or instance.isFloating then
+        instance = nil
+        for index = #order, 1, -1 do
+            local candidate = order[index]
+            if candidate.visible and not candidate.isFloating then
+                instance = candidate
+                activeDockedPanel = candidate.id
+                break
+            end
+        end
+    end
+    if instance then raiseDockedPanel(instance) end
 end
 
 function WindowManager.defer(callback)
@@ -171,6 +202,7 @@ function WindowManager.updateLayout()
         end
 
     end
+    raiseActiveDockedPanel()
 
 end
 
@@ -361,11 +393,15 @@ local function buildDocked(instance)
     )
 
     title.fgcolor = appearance.text
+    if config.chrome == false then
+        titlebar:hide()
+    end
 
+    local contentTop = config.chrome == false and 0 or 28
     local container = ui.Panel(
-        panel, 0, 28,
+        panel, 0, contentTop,
         panel.width,
-        math.max(1, panel.height - 28)
+        math.max(1, panel.height - contentTop)
     )
 
     container.bgcolor = appearance.background
@@ -456,9 +492,14 @@ local function buildDocked(instance)
         local w = panel.width
         local h = panel.height
 
-        setRect(titlebar, 0, 0, w, 28)
+        local contentTop = config.chrome == false and 0 or 28
+        if config.chrome == false then
+            titlebar:hide()
+        else
+            setRect(titlebar, 0, 0, w, 28)
+        end
 
-        setRect(container, 0, 28, w, h - 28)
+        setRect(container, 0, contentTop, w, h - contentTop)
 
         local right = w
 
@@ -513,6 +554,7 @@ local function buildDocked(instance)
     instance.docked = {
         panel = panel,
         titlebar = titlebar,
+        title = title,
         container = container,
         view = view,
         menu = menu,
@@ -762,6 +804,14 @@ end
 
 -- WINDOW VISIBILITY
 
+function WindowManager.raise(id)
+    local instance = findWindow(id)
+    if not instance then return false end
+    if not instance.isFloating then activeDockedPanel = instance.id end
+    raiseDockedPanel(instance)
+    return true
+end
+
 function WindowManager.show(id)
 
     local instance = findWindow(id)
@@ -775,7 +825,9 @@ function WindowManager.show(id)
     if instance.isFloating then
         instance.floatingWindow:show()
     else
+        activeDockedPanel = instance.id
         instance.panel:show()
+        raiseDockedPanel(instance)
     end
 
     layoutDirty = true
@@ -793,6 +845,7 @@ function WindowManager.hide(id)
     end
 
     instance.visible = false
+    if activeDockedPanel == instance.id then activeDockedPanel = nil end
 
     instance.panel:hide()
 
@@ -853,8 +906,10 @@ function WindowManager.redock(id)
 
     instance.isFloating = false
     instance.visible = true
+    activeDockedPanel = instance.id
 
     instance.panel:show()
+    raiseDockedPanel(instance)
 
     layoutDirty = true
 
@@ -934,12 +989,41 @@ end
 
 -- PUBLIC ACCESS
 
+function WindowManager.setTitle(id, title)
+    local instance = findWindow(id)
+    if not instance then return false end
+    assert(type(title) == "string", "Window title must be a string")
+    if instance.docked and instance.docked.title then
+        instance.docked.title.text = title
+    end
+    return true
+end
+
 function WindowManager.getWindow(id)
     return findWindow(id)
 end
 
 function WindowManager.getWindows()
     return windows
+end
+
+function WindowManager.getConfigurations()
+    local configurations = {}
+    local seen = {}
+    for _, instance in ipairs(order) do
+        if not seen[instance.typeId] then
+            seen[instance.typeId] = true
+            configurations[#configurations + 1] = instance.config
+        end
+    end
+    return configurations
+end
+
+function WindowManager.toggle(id)
+    local instance = findWindow(id)
+    if not instance then return false end
+    if instance.visible then return WindowManager.hide(instance.id) end
+    return WindowManager.show(instance.id)
 end
 
 function WindowManager.getContent(id)
@@ -956,6 +1040,12 @@ function WindowManager.shutdown()
 
     shuttingDown = true
     pending = {}
+
+    for _, resource in pairs(contentResources) do
+        if resource.content.shutdown then
+            resource.content:shutdown()
+        end
+    end
 
     for _, instance in ipairs(order) do
 

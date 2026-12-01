@@ -17,7 +17,8 @@ call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b %errorlevel%
 
 if not exist modules\RendererLibrary mkdir modules\RendererLibrary
-cl /nologo /std:c++17 /EHsc /W4 /O2 /MD /DUNICODE /D_UNICODE /LD /Iinclude /Iinclude\lua RendererLibrary\VoxelWorld.cpp RendererLibrary\D3D11Renderer.cpp RendererLibrary\NativeD3D11.cpp /Fo:modules\RendererLibrary\ /Fe:modules\RendererLibrary\NativeD3D11.dll /link /LIBPATH:lib lua55.lib d3d11.lib dxgi.lib d3dcompiler.lib user32.lib
+cl /nologo /std:c++17 /EHsc /W4 /O2 /MD /DUNICODE /D_UNICODE /LD /Iinclude /Iinclude\lua RendererLibrary\VoxelWorld.cpp RendererLibrary\D3D11Renderer.cpp RendererLibrary\NativeD3D11.cpp /Fo:modules\RendererLibrary\ /Fe:modules\RendererLibrary\NativeD3D11.dll /link /LIBPATH:lib lua55.lib d3d11.lib dxgi.lib d3dcompiler.lib user32.lib comdlg32.lib
+
 if errorlevel 1 exit /b %errorlevel%
 
 set "OUTPUT=%~1"
@@ -26,7 +27,7 @@ for %%I in ("%OUTPUT%") do set "OUTDIR=%%~dpI"
 if not exist "%OUTDIR%" mkdir "%OUTDIR%"
 "%~dp0bin\rtc.exe" -w -lui -lcanvas -o "%OUTPUT%" main.lua
 if errorlevel 1 exit /b %errorlevel%
-for %%D in (Console Diagnostics Editor Engine WindowConfigs) do xcopy "%~dp0%%D" "%OUTDIR%%%D" /E /I /Y >nul
+for %%D in (Console Diagnostics Editor Engine WindowConfigs Assets) do xcopy "%~dp0%%D" "%OUTDIR%%%D" /E /I /Y >nul
 if errorlevel 1 exit /b %errorlevel%
 xcopy "%~dp0modules\C" "%OUTDIR%modules\C" /E /I /Y >nul
 if errorlevel 1 exit /b %errorlevel%
@@ -46,5 +47,7 @@ if exist "%~dp0Shaders\" (
 copy /Y "%~dp0bin\lua55.dll" "%OUTDIR%lua55.dll" >nul
 if errorlevel 1 exit /b %errorlevel%
 copy /Y "%~dp0Engine.ini" "%OUTDIR%Engine.ini" >nul
+if errorlevel 1 exit /b %errorlevel%
+copy /Y "%~dp0ProjectSettings.ini" "%OUTDIR%ProjectSettings.ini" >nul
 if errorlevel 1 exit /b %errorlevel%
 exit /b 0

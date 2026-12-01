@@ -46,6 +46,7 @@ struct Mesh {
 struct Chunk {
 	ChunkKey key;
 	std::array<std::uint16_t, ChunkSize * ChunkSize * ChunkSize> blocks{};
+	std::array<std::uint64_t, ChunkSize * ChunkSize * ChunkSize / 64> occupancy{};
 	std::array<Mesh, LodCount> lodMeshes;
 	std::uint64_t revision{};
 	std::uint64_t meshRevision{};
@@ -71,6 +72,7 @@ public:
 	std::size_t pendingMeshCount() const noexcept;
 	std::size_t chunkCount() const noexcept;
 	const std::unordered_map<ChunkKey, Chunk, ChunkKeyHash>& chunks() const noexcept;
+	const std::vector<ChunkKey>& mortonOrderedChunkKeys() const;
 	const Mesh* getMesh(const ChunkKey& key, int lod) const noexcept;
 	std::uint64_t revision() const noexcept;
 	bool castRay(const std::array<double, 3>& origin,
@@ -87,6 +89,8 @@ private:
 	std::unordered_map<ChunkKey, Chunk, ChunkKeyHash> chunks_;
 	std::vector<ChunkKey> dirtyQueue_;
 	std::size_t dirtyHead_{};
+	mutable std::vector<ChunkKey> mortonOrderedChunkKeys_;
+	mutable bool mortonOrderDirty_{true};
 	std::uint64_t revision_{};
 };
 

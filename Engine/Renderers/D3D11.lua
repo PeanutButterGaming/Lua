@@ -1,6 +1,7 @@
 local ui = require "ui"
 local c = require "c"
 local NativeD3D11 = require "RendererLibrary.NativeD3D11"
+local Settings = require "Engine.Settings"
 local Direct2D = require "Engine.Renderers.Direct2D"
 local Logger = require "Diagnostics.Logger"
 
@@ -25,12 +26,23 @@ local nativeLibrary = c.Library(
 )
 nativeLibrary.RendererLibrary_WindowHandleValue = "(p)."
 
+function D3D11.raiseWidget(parent)
+	local widget = Widget(parent)
+	local windowHandle = nativeLibrary.RendererLibrary_WindowHandleValue(widget.hwnd)
+	assert(NativeD3D11.raiseWindow(windowHandle),
+		"Could not raise dockable window above sibling panels")
+end
+
 function D3D11.initialize()
 	Direct2D.initialize()
 end
 
 function D3D11.createCanvas(parent)
 	return ui.Canvas(parent)
+end
+
+function D3D11.openModelFile()
+	return NativeD3D11.openModelFile()
 end
 
 function D3D11.drawGraph(canvas, settings)
@@ -57,8 +69,18 @@ function D3D11.createViewport(parent)
 		)
 	end
 
-	function viewport:update(world, camera)
-		NativeD3D11.renderViewport(self.id, world, camera)
+	function viewport:readInput()
+		return NativeD3D11.viewportInput(self.id)
+	end
+
+	function viewport:selectScreenRect(world, camera, width, height, gridScale, x1, y1, x2, y2)
+		return world:selectScreenRect(camera, width, height, gridScale, x1, y1, x2, y2)
+	end
+
+	function viewport:update(world, camera, light, gridScale, wireframe)
+		local fps, frameTimeMilliseconds = NativeD3D11.renderViewport(
+			self.id, world, camera, light, gridScale,
+			Settings.get("meshRebuildChunksPerFrame"), wireframe == true)
 		local message = NativeD3D11.takeShaderMessage(self.id)
 		if message then
 			if message:find("failed", 1, true) then
@@ -67,6 +89,7 @@ function D3D11.createViewport(parent)
 				Logger.info(message)
 			end
 		end
+		return fps, frameTimeMilliseconds
 	end
 
 	function viewport:compileShaders()

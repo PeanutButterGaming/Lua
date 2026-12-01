@@ -27,7 +27,8 @@ local Object = Class.define("Object", nil, function(self, properties)
 		transform = true,
 		properties = true,
 		components = true,
-		children = true
+		children = true,
+		sleeping = true
 	}
 	local serializableProperties = {}
 
@@ -45,6 +46,7 @@ local Object = Class.define("Object", nil, function(self, properties)
 	self.name = properties.name or "Object"
 	self.className = getmetatable(self).__name
 	self.enabled = properties.enabled ~= false
+	self.isSleeping = properties.sleeping == true
 	self.transform = properties.transform or {
 		position = {0, 0, 0},
 		rotation = {0, 0, 0},
@@ -76,6 +78,7 @@ function Object:addChild(child)
 
 	child.parent = self
 	self.children[#self.children + 1] = child
+	self:wake()
 
 	return child
 
@@ -109,6 +112,7 @@ function Object:addComponent(classOrName, properties)
 	local component = componentClass.new(properties)
 	component.owner = self
 	self.components[#self.components + 1] = component
+	self:wake()
 	component:onAttach()
 
 	return component
@@ -148,6 +152,20 @@ function Object:getComponent(classOrName)
 
 end
 
+function Object:sleep()
+	self.isSleeping = true
+	return true
+end
+
+function Object:wake()
+	local current = self
+	while current do
+		current.isSleeping = false
+		current = current.parent
+	end
+	return true
+end
+
 function Object:onDestroy()
 end
 
@@ -171,7 +189,7 @@ end
 
 function Object:update(dt)
 
-	if not self.enabled then
+	if not self.enabled or self.isSleeping then
 		return
 	end
 
@@ -212,6 +230,7 @@ function Object:toTable()
 		class = self.className,
 		name = self.name,
 		enabled = self.enabled,
+		sleeping = self.isSleeping,
 		transform = self.transform,
 		properties = self.properties,
 		components = components,
