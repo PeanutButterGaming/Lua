@@ -115,7 +115,7 @@ function init()
     print("[CORE] Creating Console")
 
     local consoleWindow = createDockableWindow(
-        require("WindowConfigs.Console")
+        require("WindowConfigs.Console")winget install --id Git.Git -e --source winget
     )
 
     local console = consoleWindow.content
