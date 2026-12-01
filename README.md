@@ -92,6 +92,14 @@ Loads and executes the Lua script in "filename", with optional arguments (each w
 ```
 To get started with LuaRT and make your first steps, follow the [Getting started tutorial](https://www.luart.org/doc/install.html)
 
+## Native 3D renderer
+
+The engine's 3D viewport and voxel meshing backend are implemented in C++ and use Direct3D 11; the existing editor UI and 2D canvas continue to use LuaRT/Direct2D. Direct3D 11 headers and libraries come from the Windows SDK.
+
+To build on 64-bit Windows, install Visual Studio C++ build tools and LuaRT's compiler/runtime files, then run `build.bat` from the repository root. You can pass an alternate executable path to avoid replacing `dist\main.exe`, for example `build.bat dist\main-test.exe`. The script builds `modules\RendererLibrary\NativeD3D11.dll` and packages the Lua sources, required `json` and C FFI modules, native renderer, and shader assets.
+
+`Engine.ini` selects the renderer with `[Graphics] api=dx11`; `fallback=direct2d` keeps the 2D renderer available if native initialization fails. Space, while the pointer is over a viewport, compiles all `Shaders\**\*.hlsl` assets under the application root using `VSMain` and `PSMain` entry points, then reloads the bundled `RendererLibrary\VoxelRenderer.hlsl`. The optional `Shaders` directory is copied by `build.bat`. The viewport currently renders the runtime voxel world; scene-owned voxel serialization and a full reflective properties/tree editor remain future work.
+
 ## :small_blue_diamond:Supporting
 
 There have been many hours of hard work put into LuaRT. Your support will be greatly appreciated!

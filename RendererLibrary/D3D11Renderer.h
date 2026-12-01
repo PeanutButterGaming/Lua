@@ -1,0 +1,49 @@
+#pragma once
+
+#include "VoxelWorld.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <Windows.h>
+#include <memory>
+#include <string>
+
+namespace RendererLibrary {
+
+struct CameraState {
+	float position[3]{0.0f, 0.0f, -12.0f};
+	float yaw{};
+	float pitch{};
+	float fieldOfView{60.0f};
+};
+
+class D3D11Viewport {
+public:
+	static std::unique_ptr<D3D11Viewport> create(HWND parent, int width, int height,
+		std::wstring shaderPath, std::string& error);
+	~D3D11Viewport();
+
+	D3D11Viewport(const D3D11Viewport&) = delete;
+	D3D11Viewport& operator=(const D3D11Viewport&) = delete;
+
+	bool resize(int width, int height, std::string& error);
+	bool handleResize(int width, int height, std::string& error);
+	bool render(VoxelWorld& world, const CameraState& camera, std::string& error);
+	bool compileShaders(std::string& error);
+	bool compileProjectShaders(std::string& error);
+	void setShaderMessage(std::string message);
+	std::string takeShaderMessage();
+	void destroy() noexcept;
+
+private:
+	struct Impl;
+	explicit D3D11Viewport(std::unique_ptr<Impl> impl);
+	std::unique_ptr<Impl> impl_;
+};
+
+}

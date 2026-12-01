@@ -5,7 +5,7 @@
       "label": "LuaRT: Run",
       "type": "process",
       "command": "${workspaceFolder}\\bin\\wluart.exe",
-      "args": ["${workspaceFolder}\\main.wlua"],
+      "args": ["${workspaceFolder}\\main.lua"],
       "group": "build",
       "problemMatcher": []
     },
