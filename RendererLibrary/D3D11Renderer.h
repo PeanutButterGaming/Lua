@@ -10,6 +10,8 @@
 #endif
 
 #include <Windows.h>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -29,6 +31,29 @@ struct LightState {
 	float radiantIntensity{35.0f};
 };
 
+// Per-frame measurements. GPU time comes from D3D11 timestamp queries that are read
+// back a few frames later without stalling, so it reflects work the GPU actually
+// completed; the cpu* fields only time command submission on the calling thread.
+struct RenderStats {
+	std::uint64_t frame{};
+	double cpuMeshRebuildMs{};
+	double cpuSubmitMs{};      // building constants + issuing draw calls
+	double cpuPresentMs{};     // Present(), includes any vsync wait
+	double cpuTotalMs{};
+	double gpuMs{};            // most recent completed GPU frame time (0 until available)
+	double gpuMsSmoothed{};
+	bool gpuTimingAvailable{};
+	std::size_t meshRebuilds{};
+	std::size_t chunksIterated{};
+	std::size_t chunksDrawn{};
+	std::size_t batchesDrawn{};
+	std::size_t indicesDrawn{};
+	std::size_t bufferUploads{};
+	std::size_t gpuBatchCount{};
+	std::uint64_t gpuBufferBytes{};
+	int msaaSamples{1};
+};
+
 class D3D11Viewport {
 public:
 	static std::unique_ptr<D3D11Viewport> create(HWND parent, int width, int height,
@@ -45,6 +70,7 @@ public:
 		float globalVoxelGridScale, std::size_t meshRebuildBudget, bool wireframe,
 		int antiAliasingSamples, double& framesPerSecond, double& frameTimeMilliseconds,
 		std::string& error);
+	RenderStats renderStats() const;
 	bool compileShaders(std::string& error);
 	bool compileProjectShaders(std::string& error);
 	void setShaderMessage(std::string message);

@@ -55,8 +55,35 @@ struct GpuBatch {
 	ComPtr<ID3D11Buffer> vertices;
 	ComPtr<ID3D11Buffer> indices;
 	std::uint64_t revision{};
+	std::uint64_t lastUsedFrame{};
+	std::uint64_t bytes{};
 	UINT indexCount{};
 };
+
+// One in-flight GPU timing measurement. Results are polled on later frames so the
+// CPU never waits for the GPU.
+struct GpuTimerSlot {
+	ComPtr<ID3D11Query> disjoint;
+	ComPtr<ID3D11Query> begin;
+	ComPtr<ID3D11Query> end;
+	bool pending{};
+};
+constexpr std::size_t GpuTimerSlotCount = 4;
+
+bool createGpuTimerSlots(ID3D11Device* device, std::array<GpuTimerSlot, GpuTimerSlotCount>& slots) {
+	D3D11_QUERY_DESC disjointDesc{};
+	disjointDesc.Query = D3D11_QUERY_TIMESTAMP_DISJOINT;
+	D3D11_QUERY_DESC timestampDesc{};
+	timestampDesc.Query = D3D11_QUERY_TIMESTAMP;
+	for (auto& slot : slots) {
+		if (FAILED(device->CreateQuery(&disjointDesc, &slot.disjoint))
+			|| FAILED(device->CreateQuery(&timestampDesc, &slot.begin))
+			|| FAILED(device->CreateQuery(&timestampDesc, &slot.end))) {
+			return false;
+		}
+	}
+	return true;
+}
 
 struct alignas(16) ViewConstants {
 	XMFLOAT4X4 worldViewProjection;
@@ -111,7 +138,7 @@ void logDxgiInfoQueue(const char* context) {
 	if (FAILED(DXGIGetDebugInterface1(0, IID_PPV_ARGS(&infoQueue)))) return;
 	// DXGI_DEBUG_ALL without pulling in dxguid.lib.
 	static const GUID allMessages = {0xe48ae283, 0xda80, 0x490b,
-		{0x87, 0xe6, 0x43, 0xe9, 0xcf, 0x8c, 0x8c, 0x8c}};
+		{0x87, 0xe6, 0x43, 0xe9, 0xa9, 0xcf, 0xda, 0x08}};
 	const UINT64 count = infoQueue->GetNumStoredMessages(allMessages);
 	for (UINT64 index = 0; index < count; ++index) {
 		SIZE_T length = 0;
@@ -216,6 +243,24 @@ std::array<float, 4> materialColor(std::uint16_t) {
 	return {0.8f, 0.8f, 0.8f, 1.0f};
 }
 
+// Largest power-of-two sample count <= requested that the device supports for both
+// the color and depth formats used by the viewport. 1 means no multisampling.
+int supportedSampleCount(ID3D11Device* device, int requested) {
+	int count = std::clamp(requested, 1, 8);
+	while ((count & (count - 1)) != 0) count &= count - 1;
+	for (; count > 1; count >>= 1) {
+		UINT colorLevels = 0;
+		UINT depthLevels = 0;
+		if (SUCCEEDED(device->CheckMultisampleQualityLevels(DXGI_FORMAT_R8G8B8A8_UNORM,
+				static_cast<UINT>(count), &colorLevels)) && colorLevels > 0
+			&& SUCCEEDED(device->CheckMultisampleQualityLevels(DXGI_FORMAT_D24_UNORM_S8_UINT,
+				static_cast<UINT>(count), &depthLevels)) && depthLevels > 0) {
+			break;
+		}
+	}
+	return count;
+}
+
 int selectLod(const ChunkKey& key, const CameraState& camera, float voxelScale) {
 	const float centerX = static_cast<float>(key.x * ChunkSize + ChunkSize / 2) * voxelScale;
 	const float centerY = static_cast<float>(key.y * ChunkSize + ChunkSize / 2) * voxelScale;
@@ -249,7 +294,14 @@ struct D3D11Viewport::Impl {
 	ComPtr<ID3D11Texture2D> msaaDepthTexture;
 	ComPtr<ID3D11RenderTargetView> msaaRenderTarget;
 	ComPtr<ID3D11DepthStencilView> msaaDepthView;
-	int msaaSampleCount = 1;
+	int msaaSampleCount = 1;   // effective sample count; 0 = targets must be rebuilt
+	int msaaRequested = 1;     // last count requested by the caller
+	std::uint64_t frameCounter{};
+	std::array<GpuTimerSlot, GpuTimerSlotCount> gpuTimers;
+	std::size_t gpuTimerNext{};
+	bool gpuTimersAvailable{};
+	std::uint64_t gpuBufferBytes{};
+	RenderStats stats;
 	ComPtr<ID3D11VertexShader> vertexShader;
 	ComPtr<ID3D11PixelShader> pixelShader;
 	ComPtr<ID3D11InputLayout> inputLayout;
@@ -383,6 +435,11 @@ std::unique_ptr<D3D11Viewport> D3D11Viewport::create(HWND parent, int width, int
 			<< " debugLayer=" << (impl->debugLayer ? "on" : "off");
 		debugLog(message.str());
 	}
+
+	// Timestamp queries are optional: if they cannot be created the viewport still
+	// renders and simply reports gpuTimingAvailable = false.
+	impl->gpuTimersAvailable = createGpuTimerSlots(impl->device.Get(), impl->gpuTimers);
+	if (!impl->gpuTimersAvailable) debugLog("GPU timestamp queries unavailable");
 
 	auto viewport = std::unique_ptr<D3D11Viewport>(
 		new D3D11Viewport(std::move(impl)));
@@ -829,6 +886,12 @@ bool D3D11Viewport::compileProjectShaders(std::string& error) {
 	return compileShaders(error);
 }
 
+RenderStats D3D11Viewport::renderStats() const {
+	if (!impl_) return {};
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	return impl_->stats;
+}
+
 void D3D11Viewport::setShaderMessage(std::string message) {
 	if (impl_) impl_->shaderMessage = std::move(message);
 }
@@ -860,6 +923,46 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	}
 	std::lock_guard<std::mutex> lock(impl_->mutex);
 	const auto frameStart = std::chrono::steady_clock::now();
+	++impl_->frameCounter;
+	RenderStats frameStats = impl_->stats;   // keeps the last GPU result across frames
+	frameStats.frame = impl_->frameCounter;
+	frameStats.meshRebuilds = 0;
+	frameStats.chunksIterated = 0;
+	frameStats.chunksDrawn = 0;
+	frameStats.batchesDrawn = 0;
+	frameStats.indicesDrawn = 0;
+	frameStats.bufferUploads = 0;
+	const auto millisecondsSince = [](std::chrono::steady_clock::time_point since) {
+		return std::chrono::duration<double, std::milli>(
+			std::chrono::steady_clock::now() - since).count();
+	};
+	// Poll timestamp queries issued on earlier frames, oldest first.
+	if (impl_->gpuTimersAvailable) {
+		for (std::size_t offset = 0; offset < GpuTimerSlotCount; ++offset) {
+			auto& slot = impl_->gpuTimers[(impl_->gpuTimerNext + offset) % GpuTimerSlotCount];
+			if (!slot.pending) continue;
+			D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+			const HRESULT ready = impl_->context->GetData(slot.disjoint.Get(), &disjoint,
+				sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+			if (ready == S_FALSE) break;               // not finished yet; later slots are newer
+			slot.pending = false;
+			if (FAILED(ready) || disjoint.Disjoint || disjoint.Frequency == 0) continue;
+			UINT64 beginTicks = 0;
+			UINT64 endTicks = 0;
+			if (impl_->context->GetData(slot.begin.Get(), &beginTicks, sizeof(beginTicks),
+					D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK
+				|| impl_->context->GetData(slot.end.Get(), &endTicks, sizeof(endTicks),
+					D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || endTicks < beginTicks) {
+				continue;
+			}
+			const double gpuMs = static_cast<double>(endTicks - beginTicks) * 1000.0
+				/ static_cast<double>(disjoint.Frequency);
+			frameStats.gpuMs = gpuMs;
+			frameStats.gpuMsSmoothed = frameStats.gpuMsSmoothed == 0.0
+				? gpuMs : frameStats.gpuMsSmoothed * 0.9 + gpuMs * 0.1;
+			frameStats.gpuTimingAvailable = true;
+		}
+	}
 	if (!std::isfinite(globalVoxelGridScale) || globalVoxelGridScale <= 0.0f) {
 		error = "globalVoxelGridScale must be positive and finite";
 		return false;
@@ -886,90 +989,125 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		}
 	}
 	if (!impl_->renderTarget) return true;
-	world.rebuildDirtyMeshes(meshRebuildBudget);
-	const int msaaSamples = antiAliasingSamples > 1 ? antiAliasingSamples : 1;
-	const bool useMsaa = msaaSamples > 1;
+	const auto rebuildStart = std::chrono::steady_clock::now();
+	frameStats.meshRebuilds = world.rebuildDirtyMeshes(meshRebuildBudget);
+	frameStats.cpuMeshRebuildMs = millisecondsSince(rebuildStart);
+	const int requestedSamples = antiAliasingSamples > 1 ? antiAliasingSamples : 1;
 	ID3D11RenderTargetView* renderTargetView = impl_->renderTarget.Get();
 	ID3D11DepthStencilView* depthTargetView = impl_->depthView.Get();
-	if (impl_->msaaSampleCount != msaaSamples) {
-		impl_->msaaSampleCount = msaaSamples;
-		impl_->msaaRenderTarget.Reset();
-		impl_->msaaDepthView.Reset();
-		impl_->msaaColorTexture.Reset();
-		impl_->msaaDepthTexture.Reset();
-		D3D11_RASTERIZER_DESC rasterDesc{};
-		rasterDesc.FillMode = D3D11_FILL_SOLID;
-		rasterDesc.CullMode = D3D11_CULL_NONE;
-		rasterDesc.DepthClipEnable = TRUE;
-		rasterDesc.MultisampleEnable = useMsaa;
-		HRESULT rasterResult = impl_->device->CreateRasterizerState(&rasterDesc, &impl_->rasterizer);
-		if (FAILED(rasterResult)) {
-			error = hresultMessage("CreateRasterizerState(MSAA)", rasterResult);
-			return false;
-		}
-		rasterDesc.FillMode = D3D11_FILL_WIREFRAME;
-		rasterDesc.MultisampleEnable = useMsaa;
-		HRESULT wireframeRasterResult = impl_->device->CreateRasterizerState(&rasterDesc, &impl_->wireframeRasterizer);
-		if (FAILED(wireframeRasterResult)) {
-			error = hresultMessage("CreateRasterizerState(wireframe, MSAA)", wireframeRasterResult);
-			return false;
-		}
-		if (useMsaa) {
-			D3D11_TEXTURE2D_DESC msaaColorDesc{};
-			msaaColorDesc.Width = static_cast<UINT>(impl_->width);
-			msaaColorDesc.Height = static_cast<UINT>(impl_->height);
-			msaaColorDesc.MipLevels = 1;
-			msaaColorDesc.ArraySize = 1;
-			msaaColorDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-			msaaColorDesc.SampleDesc.Count = static_cast<UINT>(msaaSamples);
-			msaaColorDesc.Usage = D3D11_USAGE_DEFAULT;
-			msaaColorDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
-			HRESULT msaaColorResult = impl_->device->CreateTexture2D(&msaaColorDesc, nullptr,
-				&impl_->msaaColorTexture);
-			if (FAILED(msaaColorResult)) {
-				error = hresultMessage("CreateTexture2D(MSAA color)", msaaColorResult);
+	// msaaSampleCount == 0 means the swap-chain targets were just recreated.
+	if (impl_->msaaSampleCount == 0 || impl_->msaaRequested != requestedSamples) {
+		impl_->msaaRequested = requestedSamples;
+		const int effectiveSamples = supportedSampleCount(impl_->device.Get(), requestedSamples);
+		if (impl_->msaaSampleCount == 0 || effectiveSamples != impl_->msaaSampleCount) {
+			impl_->msaaSampleCount = effectiveSamples;
+			impl_->msaaRenderTarget.Reset();
+			impl_->msaaDepthView.Reset();
+			impl_->msaaColorTexture.Reset();
+			impl_->msaaDepthTexture.Reset();
+			const bool wantMsaa = effectiveSamples > 1;
+			D3D11_RASTERIZER_DESC rasterDesc{};
+			rasterDesc.FillMode = D3D11_FILL_SOLID;
+			rasterDesc.CullMode = D3D11_CULL_NONE;
+			rasterDesc.DepthClipEnable = TRUE;
+			rasterDesc.MultisampleEnable = wantMsaa;
+			ComPtr<ID3D11RasterizerState> solidState;
+			HRESULT rasterResult = impl_->device->CreateRasterizerState(&rasterDesc, &solidState);
+			if (FAILED(rasterResult)) {
+				error = hresultMessage("CreateRasterizerState(MSAA)", rasterResult);
 				return false;
 			}
-			D3D11_RENDER_TARGET_VIEW_DESC msaaRenderTargetDesc{};
-			msaaRenderTargetDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-			msaaRenderTargetDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
-			HRESULT msaaRenderTargetResult = impl_->device->CreateRenderTargetView(
-				impl_->msaaColorTexture.Get(), &msaaRenderTargetDesc, &impl_->msaaRenderTarget);
-			if (FAILED(msaaRenderTargetResult)) {
-				error = hresultMessage("CreateRenderTargetView(MSAA)", msaaRenderTargetResult);
+			rasterDesc.FillMode = D3D11_FILL_WIREFRAME;
+			ComPtr<ID3D11RasterizerState> wireframeState;
+			rasterResult = impl_->device->CreateRasterizerState(&rasterDesc, &wireframeState);
+			if (FAILED(rasterResult)) {
+				error = hresultMessage("CreateRasterizerState(wireframe, MSAA)", rasterResult);
 				return false;
 			}
-			D3D11_TEXTURE2D_DESC msaaDepthDesc{};
-			msaaDepthDesc.Width = static_cast<UINT>(impl_->width);
-			msaaDepthDesc.Height = static_cast<UINT>(impl_->height);
-			msaaDepthDesc.MipLevels = 1;
-			msaaDepthDesc.ArraySize = 1;
-			msaaDepthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-			msaaDepthDesc.SampleDesc.Count = static_cast<UINT>(msaaSamples);
-			msaaDepthDesc.Usage = D3D11_USAGE_DEFAULT;
-			msaaDepthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-			HRESULT msaaDepthResult = impl_->device->CreateTexture2D(&msaaDepthDesc, nullptr,
-				&impl_->msaaDepthTexture);
-			if (FAILED(msaaDepthResult)) {
-				error = hresultMessage("CreateTexture2D(MSAA depth)", msaaDepthResult);
-				return false;
+			impl_->rasterizer = std::move(solidState);
+			impl_->wireframeRasterizer = std::move(wireframeState);
+			if (wantMsaa) {
+				const auto createMsaaTargets = [&]() -> std::string {
+					D3D11_TEXTURE2D_DESC colorDesc{};
+					colorDesc.Width = static_cast<UINT>(impl_->width);
+					colorDesc.Height = static_cast<UINT>(impl_->height);
+					colorDesc.MipLevels = 1;
+					colorDesc.ArraySize = 1;
+					colorDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+					colorDesc.SampleDesc.Count = static_cast<UINT>(effectiveSamples);
+					colorDesc.Usage = D3D11_USAGE_DEFAULT;
+					colorDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+					HRESULT hr = impl_->device->CreateTexture2D(&colorDesc, nullptr,
+						&impl_->msaaColorTexture);
+					if (FAILED(hr)) return hresultMessage("CreateTexture2D(MSAA color)", hr);
+					D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+					rtvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+					rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+					hr = impl_->device->CreateRenderTargetView(impl_->msaaColorTexture.Get(),
+						&rtvDesc, &impl_->msaaRenderTarget);
+					if (FAILED(hr)) return hresultMessage("CreateRenderTargetView(MSAA)", hr);
+					D3D11_TEXTURE2D_DESC depthDesc{};
+					depthDesc.Width = static_cast<UINT>(impl_->width);
+					depthDesc.Height = static_cast<UINT>(impl_->height);
+					depthDesc.MipLevels = 1;
+					depthDesc.ArraySize = 1;
+					depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+					depthDesc.SampleDesc.Count = static_cast<UINT>(effectiveSamples);
+					depthDesc.Usage = D3D11_USAGE_DEFAULT;
+					depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+					hr = impl_->device->CreateTexture2D(&depthDesc, nullptr,
+						&impl_->msaaDepthTexture);
+					if (FAILED(hr)) return hresultMessage("CreateTexture2D(MSAA depth)", hr);
+					D3D11_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+					dsvDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+					dsvDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+					hr = impl_->device->CreateDepthStencilView(impl_->msaaDepthTexture.Get(),
+						&dsvDesc, &impl_->msaaDepthView);
+					if (FAILED(hr)) return hresultMessage("CreateDepthStencilView(MSAA)", hr);
+					return {};
+				};
+				const std::string msaaError = createMsaaTargets();
+				if (!msaaError.empty()) {
+					// Fall back to the non-multisampled path instead of failing every
+					// frame; the failure is recorded in the debug output.
+					debugLog("MSAA disabled: " + msaaError);
+					impl_->msaaRenderTarget.Reset();
+					impl_->msaaDepthView.Reset();
+					impl_->msaaColorTexture.Reset();
+					impl_->msaaDepthTexture.Reset();
+				}
 			}
-			D3D11_DEPTH_STENCIL_VIEW_DESC msaaDepthViewDesc{};
-			msaaDepthViewDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-			msaaDepthViewDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
-			HRESULT msaaDepthViewResult = impl_->device->CreateDepthStencilView(
-				impl_->msaaDepthTexture.Get(), &msaaDepthViewDesc, &impl_->msaaDepthView);
-			if (FAILED(msaaDepthViewResult)) {
-				error = hresultMessage("CreateDepthStencilView(MSAA)", msaaDepthViewResult);
-				return false;
-			}
-		}
-		if (useMsaa) {
-			renderTargetView = impl_->msaaRenderTarget.Get();
-			depthTargetView = impl_->msaaDepthView.Get();
 		}
 	}
+	// Select the targets on EVERY frame, not only on the frame they were created.
+	const bool useMsaa = impl_->msaaSampleCount > 1 && impl_->msaaRenderTarget
+		&& impl_->msaaDepthView && impl_->msaaColorTexture;
+	if (useMsaa) {
+		renderTargetView = impl_->msaaRenderTarget.Get();
+		depthTargetView = impl_->msaaDepthView.Get();
+	}
 	if (renderTargetView == nullptr || depthTargetView == nullptr) return true;
+	frameStats.msaaSamples = useMsaa ? impl_->msaaSampleCount : 1;
+	// Open a GPU timing region. If every slot is still in flight (GPU more than
+	// GpuTimerSlotCount frames behind) this frame is simply not timed.
+	GpuTimerSlot* activeTimer = nullptr;
+	if (impl_->gpuTimersAvailable) {
+		auto& slot = impl_->gpuTimers[impl_->gpuTimerNext];
+		if (!slot.pending) {
+			impl_->context->Begin(slot.disjoint.Get());
+			impl_->context->End(slot.begin.Get());
+			activeTimer = &slot;
+		}
+	}
+	const auto closeGpuTimer = [&]() {
+		if (activeTimer == nullptr) return;
+		impl_->context->End(activeTimer->end.Get());
+		impl_->context->End(activeTimer->disjoint.Get());
+		activeTimer->pending = true;
+		impl_->gpuTimerNext = (impl_->gpuTimerNext + 1) % GpuTimerSlotCount;
+		activeTimer = nullptr;
+	};
+	const auto submitStart = std::chrono::steady_clock::now();
 	const float clearColor[] = {0.07f, 0.08f, 0.1f, 1.0f};
 	impl_->context->ClearRenderTargetView(renderTargetView, clearColor);
 	impl_->context->ClearDepthStencilView(depthTargetView,
@@ -1006,6 +1144,7 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		const auto chunkEntry = world.chunks().find(chunkKey);
 		if (chunkEntry == world.chunks().end()) continue;
 		const auto& chunk = chunkEntry->second;
+		++frameStats.chunksIterated;
 		if (chunk.dirty && chunk.meshRevision == 0) continue;
 		const int lod = selectLod(chunkKey, camera, globalVoxelGridScale);
 		const Mesh& mesh = chunk.lodMeshes[static_cast<std::size_t>(lod)];
@@ -1016,6 +1155,7 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 				static_cast<float>(chunkKey.x * ChunkSize) * globalVoxelGridScale,
 				static_cast<float>(chunkKey.y * ChunkSize) * globalVoxelGridScale,
 				static_cast<float>(chunkKey.z * ChunkSize) * globalVoxelGridScale);
+		bool chunkDrawn = false;
 		ViewConstants constants{};
 		XMStoreFloat4x4(&constants.worldViewProjection,
 			XMMatrixTranspose(worldMatrix * viewProjection));
@@ -1030,7 +1170,11 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 			if (batch.indices.empty() || batch.vertices.empty()) continue;
 			const GpuKey key{chunkKey, lod, batch.material};
 			auto& gpu = impl_->gpuMeshes[key];
+			gpu.lastUsedFrame = impl_->frameCounter;
 			if (gpu.revision != chunk.meshRevision || !gpu.vertices || !gpu.indices) {
+				const auto vertexBytes = static_cast<std::uint64_t>(batch.vertices.size() * sizeof(Vertex));
+				const auto indexBytes = static_cast<std::uint64_t>(batch.indices.size()
+					* sizeof(std::uint32_t));
 				D3D11_BUFFER_DESC vertexDesc{};
 				vertexDesc.ByteWidth = static_cast<UINT>(batch.vertices.size() * sizeof(Vertex));
 				vertexDesc.Usage = D3D11_USAGE_IMMUTABLE;
@@ -1041,6 +1185,7 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 					&gpu.vertices);
 				if (FAILED(result)) {
 					error = hresultMessage("CreateBuffer(vertices)", result);
+					closeGpuTimer();
 					return false;
 				}
 				D3D11_BUFFER_DESC indexDesc{};
@@ -1053,10 +1198,14 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 				result = impl_->device->CreateBuffer(&indexDesc, &indexData, &gpu.indices);
 				if (FAILED(result)) {
 					error = hresultMessage("CreateBuffer(indices)", result);
+					closeGpuTimer();
 					return false;
 				}
 				gpu.indexCount = static_cast<UINT>(batch.indices.size());
 				gpu.revision = chunk.meshRevision;
+				impl_->gpuBufferBytes = impl_->gpuBufferBytes - gpu.bytes + vertexBytes + indexBytes;
+				gpu.bytes = vertexBytes + indexBytes;
+				++frameStats.bufferUploads;
 			}
 
 			const auto color = materialColor(batch.material);
@@ -1071,24 +1220,43 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 				&stride, &offset);
 			impl_->context->IASetIndexBuffer(gpu.indices.Get(), DXGI_FORMAT_R32_UINT, 0);
 			impl_->context->DrawIndexed(gpu.indexCount, 0, 0);
+			++frameStats.batchesDrawn;
+			frameStats.indicesDrawn += gpu.indexCount;
+			chunkDrawn = true;
+		}
+		if (chunkDrawn) ++frameStats.chunksDrawn;
+	}
+
+	// Sweep once a second instead of walking every entry every frame. Entries are
+	// dropped when their chunk is gone, or when a (chunk, LOD, material) batch has
+	// not been drawn for a while - otherwise every LOD a chunk ever used would stay
+	// resident in GPU memory until the chunk itself was deleted.
+	constexpr std::uint64_t SweepIntervalFrames = 60;
+	constexpr std::uint64_t IdleFramesBeforeEviction = 300;
+	if (impl_->frameCounter % SweepIntervalFrames == 0) {
+		for (auto item = impl_->gpuMeshes.begin(); item != impl_->gpuMeshes.end();) {
+			const bool chunkGone = world.chunks().find(item->first.chunk) == world.chunks().end();
+			const bool idle = impl_->frameCounter - item->second.lastUsedFrame
+				> IdleFramesBeforeEviction;
+			if (chunkGone || idle) {
+				impl_->gpuBufferBytes -= item->second.bytes;
+				item = impl_->gpuMeshes.erase(item);
+			} else {
+				++item;
+			}
 		}
 	}
 
-	for (auto item = impl_->gpuMeshes.begin(); item != impl_->gpuMeshes.end();) {
-		const auto chunk = world.chunks().find(item->first.chunk);
-		if (chunk == world.chunks().end()) {
-			item = impl_->gpuMeshes.erase(item);
-		} else {
-			++item;
-		}
-	}
-
-	if (msaaSamples > 1) {
+	if (useMsaa) {
 		// [CHANGE 001-03] Anti-aliasing: resolve the multisample target into the back buffer
 		impl_->context->ResolveSubresource(impl_->backBuffer.Get(), 0, impl_->msaaColorTexture.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
 	}
 
+	closeGpuTimer();
+	frameStats.cpuSubmitMs = millisecondsSince(submitStart);
+	const auto presentStart = std::chrono::steady_clock::now();
 	const HRESULT presentResult = impl_->swapChain->Present(1, 0);
+	frameStats.cpuPresentMs = millisecondsSince(presentStart);
 	if (FAILED(presentResult)) {
 		error = hresultMessage("IDXGISwapChain::Present", presentResult);
 		return false;
@@ -1101,6 +1269,10 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 			? measuredMilliseconds
 			: impl_->smoothedFrameTimeMilliseconds * 0.9 + measuredMilliseconds * 0.1;
 	}
+	frameStats.cpuTotalMs = measuredMilliseconds;
+	frameStats.gpuBatchCount = impl_->gpuMeshes.size();
+	frameStats.gpuBufferBytes = impl_->gpuBufferBytes;
+	impl_->stats = frameStats;
 	frameTimeMilliseconds = impl_->smoothedFrameTimeMilliseconds;
 	framesPerSecond = frameTimeMilliseconds > 0.0 ? 1000.0 / frameTimeMilliseconds : 0.0;
 	return true;

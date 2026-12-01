@@ -269,6 +269,40 @@ int main() {
 	}
 
 	{
+		// A rebuild caused only by a neighboring edit must advance meshRevision, because
+		// the renderer re-uploads GPU buffers by comparing meshRevision values.
+		VoxelWorld world;
+		world.setBlock(15, 0, 0, 1);
+		world.setBlock(16, 0, 0, 1);
+		world.rebuildDirtyMeshes(100);
+		const ChunkKey left{0, 0, 0};
+		const auto revisionBefore = world.chunks().at(left).meshRevision;
+		const auto quadsBefore = world.getMesh(left, 0)->quadCount;
+		world.setBlock(16, 0, 0, 0);
+		world.setBlock(16, 5, 5, 1);
+		world.rebuildDirtyMeshes(100);
+		assert(world.getMesh(left, 0)->quadCount > quadsBefore);
+		assert(world.chunks().at(left).meshRevision != revisionBefore);
+	}
+
+	{
+		// A coarse LOD cell samples up to 7 blocks into the neighbor chunk, so an edit
+		// that is not on the chunk face can still change this chunk's LOD mesh.
+		VoxelWorld world;
+		world.setBlock(14, 0, 0, 1);
+		world.setBlock(15, 0, 0, 1);
+		world.setBlock(17, 0, 0, 1);
+		world.setBlock(20, 5, 5, 1);
+		world.rebuildDirtyMeshes(100);
+		const ChunkKey left{0, 0, 0};
+		const auto lodQuadsBefore = world.getMesh(left, 1)->quadCount;
+		world.setBlock(17, 0, 0, 0);
+		world.rebuildDirtyMeshes(100);
+		const auto* lodMesh = world.getMesh(left, 1);
+		assert(lodMesh != nullptr && lodMesh->quadCount > lodQuadsBefore);
+	}
+
+	{
 		VoxelWorld world;
 		world.setBlock(-1, 0, 0, 3);
 		world.setBlock(-1, 1, 0, 5);

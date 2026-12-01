@@ -584,6 +584,39 @@ int renderViewport(lua_State* state) {
 	return 2;
 }
 
+int getRendererStats(lua_State* state) {
+	auto& viewport = checkViewport(state, 1);
+	const RendererLibrary::RenderStats stats = viewport.viewport->renderStats();
+	lua_createtable(state, 0, 19);
+	const auto setNumber = [&](const char* name, double value) {
+		lua_pushnumber(state, value);
+		lua_setfield(state, -2, name);
+	};
+	const auto setInteger = [&](const char* name, std::uint64_t value) {
+		lua_pushinteger(state, static_cast<lua_Integer>(value));
+		lua_setfield(state, -2, name);
+	};
+	setInteger("frame", stats.frame);
+	setNumber("cpuMeshRebuildMs", stats.cpuMeshRebuildMs);
+	setNumber("cpuSubmitMs", stats.cpuSubmitMs);
+	setNumber("cpuPresentMs", stats.cpuPresentMs);
+	setNumber("cpuTotalMs", stats.cpuTotalMs);
+	setNumber("gpuMs", stats.gpuMs);
+	setNumber("gpuMsSmoothed", stats.gpuMsSmoothed);
+	lua_pushboolean(state, stats.gpuTimingAvailable);
+	lua_setfield(state, -2, "gpuTimingAvailable");
+	setInteger("meshRebuilds", stats.meshRebuilds);
+	setInteger("chunksIterated", stats.chunksIterated);
+	setInteger("chunksDrawn", stats.chunksDrawn);
+	setInteger("batchesDrawn", stats.batchesDrawn);
+	setInteger("indicesDrawn", stats.indicesDrawn);
+	setInteger("bufferUploads", stats.bufferUploads);
+	setInteger("gpuBatchCount", stats.gpuBatchCount);
+	setInteger("gpuBufferBytes", stats.gpuBufferBytes);
+	setInteger("msaaSamples", static_cast<std::uint64_t>(stats.msaaSamples));
+	return 1;
+}
+
 int compileShaders(lua_State* state) {
 	auto& viewport = checkViewport(state, 1);
 	std::string error;
@@ -628,6 +661,7 @@ const luaL_Reg moduleFunctions[] = {
 	{"destroyViewport", destroyViewport},
 	{"viewportInput", viewportInput},
 	{"renderViewport", renderViewport},
+	{"getRendererStats", getRendererStats},
 	{"compileShaders", compileShaders},
 	{"takeShaderMessage", takeShaderMessage},
 	{nullptr, nullptr}

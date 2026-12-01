@@ -170,26 +170,32 @@ void VoxelWorld::markDirty(Chunk* chunk) {
 }
 
 void VoxelWorld::markBoundaryNeighbors(const ChunkKey& key, int x, int y, int z) {
-	if (x == 0) {
-		const auto found = chunks_.find({key.x - 1, key.y, key.z});
-		if (found != chunks_.end()) markDirty(&found->second);
-	} else if (x == ChunkSize - 1) {
-		const auto found = chunks_.find({key.x + 1, key.y, key.z});
-		if (found != chunks_.end()) markDirty(&found->second);
-	}
-	if (y == 0) {
-		const auto found = chunks_.find({key.x, key.y - 1, key.z});
-		if (found != chunks_.end()) markDirty(&found->second);
-	} else if (y == ChunkSize - 1) {
-		const auto found = chunks_.find({key.x, key.y + 1, key.z});
-		if (found != chunks_.end()) markDirty(&found->second);
-	}
-	if (z == 0) {
-		const auto found = chunks_.find({key.x, key.y, key.z - 1});
-		if (found != chunks_.end()) markDirty(&found->second);
-	} else if (z == ChunkSize - 1) {
-		const auto found = chunks_.find({key.x, key.y, key.z + 1});
-		if (found != chunks_.end()) markDirty(&found->second);
+	// A coarse LOD cell of size `lod` samples `lod` blocks into the adjacent chunk,
+	// so an edit up to (coarsest lod - 1) blocks away from a chunk face can change
+	// the neighbor's LOD meshes, not only an edit exactly on the face.
+	constexpr int Reach = 1 << (LodCount - 1);
+	const auto touch = [this](const ChunkKey& neighborKey) {
+		const auto found = chunks_.find(neighborKey);
+		if (found == chunks_.end()) return;
+		// The neighbor's blocks are unchanged, but its mesh is not. Advancing the
+		// revision gives the rebuilt mesh a new meshRevision; otherwise the renderer
+		// would keep the stale GPU buffers because it compares meshRevision values.
+		++found->second.revision;
+		markDirty(&found->second);
+	};
+	const int local[3] = {x, y, z};
+	const std::int64_t base[3] = {key.x, key.y, key.z};
+	for (int axis = 0; axis < 3; ++axis) {
+		if (local[axis] < Reach) {
+			std::int64_t neighbor[3] = {base[0], base[1], base[2]};
+			--neighbor[axis];
+			touch({neighbor[0], neighbor[1], neighbor[2]});
+		}
+		if (local[axis] >= ChunkSize - Reach) {
+			std::int64_t neighbor[3] = {base[0], base[1], base[2]};
+			++neighbor[axis];
+			touch({neighbor[0], neighbor[1], neighbor[2]});
+		}
 	}
 }
 

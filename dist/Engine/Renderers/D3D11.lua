@@ -111,6 +111,14 @@ function D3D11.createViewport(parent)
 		return fps, frameTimeMilliseconds
 	end
 
+	-- Per-frame renderer measurements. gpuMs comes from GPU timestamp queries read
+	-- back a few frames late (0 / gpuTimingAvailable=false until the first result);
+	-- the cpu* fields only time command submission, not GPU execution.
+	function viewport:getStats()
+		if not self.id then return {} end
+		return NativeD3D11.getRendererStats(self.id)
+	end
+
 	function viewport:compileShaders()
 		return NativeD3D11.compileShaders(self.id)
 	end

@@ -45,7 +45,7 @@ void GSMain(triangle PixelInput input[3], inout LineStream<PixelInput> output)
     {
         PixelInput marker = input[vertex];
         float2 center = marker.position.xy;
-        float radius = viewportParams.z * 2.0f / viewportParams.xy;
+        float2 radius = viewportParams.z * 2.0f / viewportParams.xy;
         for (uint segment = 0; segment <= 8; ++segment)
         {
             float angle = tau * segment / 8.0f;
