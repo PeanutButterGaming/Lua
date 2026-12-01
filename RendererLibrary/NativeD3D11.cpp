@@ -27,6 +27,7 @@ struct LuaWorld {
 struct ViewportEntry {
 	std::unique_ptr<RendererLibrary::D3D11Viewport> viewport;
 	bool mouseLook{};
+	bool navigationActive{};
 };
 
 std::unordered_map<lua_Integer, ViewportEntry> viewports;
@@ -381,6 +382,48 @@ int resizeViewport(lua_State* state) {
 	return 0;
 }
 
+bool isApplicationForeground(HWND window) {
+	const HWND root = GetAncestor(window, GA_ROOT);
+	return root != nullptr && GetForegroundWindow() == root;
+}
+
+bool isPointerOverViewport(HWND window, POINT& clientPointer) {
+	POINT screenPointer{};
+	if (!GetCursorPos(&screenPointer)) return false;
+	const HWND under = WindowFromPoint(screenPointer);
+	if (under != window && !IsChild(window, under)) return false;
+	clientPointer = screenPointer;
+	return ScreenToClient(window, &clientPointer) != FALSE;
+}
+
+void clipCursorToWindow(HWND window) {
+	RECT client{};
+	if (!GetClientRect(window, &client)) return;
+	POINT topLeft{client.left, client.top};
+	POINT bottomRight{client.right, client.bottom};
+	if (ClientToScreen(window, &topLeft) && ClientToScreen(window, &bottomRight)) {
+		const RECT screen{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+		ClipCursor(&screen);
+	}
+}
+
+void centerCursorInWindow(HWND window) {
+	RECT client{};
+	if (!GetClientRect(window, &client)) return;
+	POINT center{(client.right - client.left) / 2, (client.bottom - client.top) / 2};
+	if (ClientToScreen(window, &center)) SetCursorPos(center.x, center.y);
+}
+
+bool beginMouseLook(ViewportEntry& viewport, HWND window) {
+	SetCapture(window);
+	viewport.mouseLook = true;
+	viewport.navigationActive = true;
+	clipCursorToWindow(window);
+	SetCursor(nullptr);
+	centerCursorInWindow(window);
+	return GetCapture() == window;
+}
+
 void releaseMouseLook(ViewportEntry& viewport) {
 	const HWND window = viewport.viewport->windowHandle();
 	const bool ownsCapture = GetCapture() == window;
@@ -404,42 +447,49 @@ int destroyViewport(lua_State* state) {
 
 int viewportInput(lua_State* state) {
 	auto& viewport = checkViewport(state, 1);
+	const bool navigationEnabled = lua_isnoneornil(state, 2)
+		? true : lua_toboolean(state, 2) != 0;
 	const HWND window = viewport.viewport->windowHandle();
+
 	const bool rightButtonDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-	const bool focused = GetFocus() == window || GetCapture() == window;
-	RECT client{};
-	POINT pointer{};
-	const bool pointerOverViewport = GetCursorPos(&pointer)
-		&& ScreenToClient(window, &pointer)
-		&& GetClientRect(window, &client)
-		&& PtInRect(&client, pointer);
+	const bool leftButtonDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+	const bool keyForward = (GetAsyncKeyState('W') & 0x8000) != 0;
+	const bool keyBackward = (GetAsyncKeyState('S') & 0x8000) != 0;
+	const bool keyLeft = (GetAsyncKeyState('A') & 0x8000) != 0;
+	const bool keyRight = (GetAsyncKeyState('D') & 0x8000) != 0;
+	const bool keyUp = (GetAsyncKeyState('E') & 0x8000) != 0;
+	const bool keyDown = (GetAsyncKeyState('Q') & 0x8000) != 0;
+	const bool keyFast = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+	const bool foreground = isApplicationForeground(window);
+	POINT clientPointer{};
+	const bool pointerOverViewport = isPointerOverViewport(window, clientPointer);
 	bool startedMouseLook = false;
-	if (rightButtonDown && focused && pointerOverViewport && !viewport.mouseLook) {
-		SetCapture(window);
-		if (GetCapture() == window) {
-			viewport.mouseLook = true;
-			startedMouseLook = true;
-		}
-		if (viewport.mouseLook && GetClientRect(window, &client)) {
-			POINT topLeft{client.left, client.top};
-			POINT bottomRight{client.right, client.bottom};
-			ClientToScreen(window, &topLeft);
-			ClientToScreen(window, &bottomRight);
-			RECT screen{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
-			ClipCursor(&screen);
-		}
-	}
-	if (!rightButtonDown || (viewport.mouseLook && GetCapture() != window)) {
+
+	if (!navigationEnabled) {
 		releaseMouseLook(viewport);
+		viewport.navigationActive = false;
+	} else if (!viewport.mouseLook) {
+		if (rightButtonDown && foreground && pointerOverViewport) {
+			startedMouseLook = beginMouseLook(viewport, window);
+		}
+	} else if (!rightButtonDown || !foreground) {
+		releaseMouseLook(viewport);
+	} else {
+		if (GetCapture() != window) SetCapture(window);
+		clipCursorToWindow(window);
+		SetCursor(nullptr);
 	}
 
-	POINT cursor{};
+	RECT client{};
+	GetClientRect(window, &client);
 	long mouseX = 0;
 	long mouseY = 0;
-	if (viewport.mouseLook && GetClientRect(window, &client)) {
-		POINT center{(client.right - client.left) / 2,
+	if (viewport.mouseLook) {
+		const POINT center{(client.right - client.left) / 2,
 			(client.bottom - client.top) / 2};
 		POINT screenCenter = center;
+		POINT cursor{};
 		if (ClientToScreen(window, &screenCenter)) {
 			if (startedMouseLook) {
 				SetCursorPos(screenCenter.x, screenCenter.y);
@@ -451,28 +501,42 @@ int viewportInput(lua_State* state) {
 		}
 	}
 
-	const bool keyboardActive = focused && IsWindowVisible(window);
-	RECT viewportRect{};
-	GetClientRect(window, &viewportRect);
-	const bool leftButtonDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0
+	const bool navigationKeyDown = keyForward || keyBackward || keyLeft || keyRight
+		|| keyUp || keyDown || keyFast;
+	if (!navigationEnabled) {
+		viewport.navigationActive = false;
+	} else if (foreground && (pointerOverViewport || viewport.mouseLook)) {
+		for (auto& other : viewports) {
+			if (&other.second != &viewport) other.second.navigationActive = false;
+		}
+		viewport.navigationActive = true;
+	} else if (!navigationKeyDown) {
+		viewport.navigationActive = false;
+	}
+	const bool keyboardActive = navigationEnabled && foreground
+		&& IsWindowVisible(window) && viewport.navigationActive;
+
+	const bool collectingSelection = leftButtonDown && !viewport.mouseLook
 		&& GetCapture() != window && pointerOverViewport;
-	if (GetCursorPos(&pointer)) ScreenToClient(window, &pointer);
-	lua_createtable(state, 0, 14);
+
+	lua_createtable(state, 0, 18);
 	lua_pushboolean(state, keyboardActive); lua_setfield(state, -2, "active");
-	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('W') & 0x8000)); lua_setfield(state, -2, "forward");
-	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('S') & 0x8000)); lua_setfield(state, -2, "backward");
-	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('A') & 0x8000)); lua_setfield(state, -2, "left");
-	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('D') & 0x8000)); lua_setfield(state, -2, "right");
-	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('E') & 0x8000)); lua_setfield(state, -2, "up");
-	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState('Q') & 0x8000)); lua_setfield(state, -2, "down");
-	lua_pushboolean(state, keyboardActive && (GetAsyncKeyState(VK_SHIFT) & 0x8000)); lua_setfield(state, -2, "fast");
+	lua_pushboolean(state, keyboardActive && keyForward); lua_setfield(state, -2, "forward");
+	lua_pushboolean(state, keyboardActive && keyBackward); lua_setfield(state, -2, "backward");
+	lua_pushboolean(state, keyboardActive && keyLeft); lua_setfield(state, -2, "left");
+	lua_pushboolean(state, keyboardActive && keyRight); lua_setfield(state, -2, "right");
+	lua_pushboolean(state, keyboardActive && keyUp); lua_setfield(state, -2, "up");
+	lua_pushboolean(state, keyboardActive && keyDown); lua_setfield(state, -2, "down");
+	lua_pushboolean(state, keyboardActive && keyFast); lua_setfield(state, -2, "fast");
+	lua_pushboolean(state, viewport.mouseLook); lua_setfield(state, -2, "looking");
+	lua_pushboolean(state, rightButtonDown); lua_setfield(state, -2, "rightDown");
 	lua_pushinteger(state, mouseX); lua_setfield(state, -2, "mouseX");
 	lua_pushinteger(state, mouseY); lua_setfield(state, -2, "mouseY");
-	lua_pushboolean(state, leftButtonDown); lua_setfield(state, -2, "leftDown");
-	lua_pushinteger(state, pointer.x); lua_setfield(state, -2, "pointerX");
-	lua_pushinteger(state, pointer.y); lua_setfield(state, -2, "pointerY");
-	lua_pushinteger(state, viewportRect.right - viewportRect.left); lua_setfield(state, -2, "width");
-	lua_pushinteger(state, viewportRect.bottom - viewportRect.top); lua_setfield(state, -2, "height");
+	lua_pushboolean(state, collectingSelection); lua_setfield(state, -2, "leftDown");
+	lua_pushinteger(state, clientPointer.x); lua_setfield(state, -2, "pointerX");
+	lua_pushinteger(state, clientPointer.y); lua_setfield(state, -2, "pointerY");
+	lua_pushinteger(state, client.right - client.left); lua_setfield(state, -2, "width");
+	lua_pushinteger(state, client.bottom - client.top); lua_setfield(state, -2, "height");
 	return 1;
 }
 

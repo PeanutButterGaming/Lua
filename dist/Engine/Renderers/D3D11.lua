@@ -69,8 +69,8 @@ function D3D11.createViewport(parent)
 		)
 	end
 
-	function viewport:readInput()
-		return NativeD3D11.viewportInput(self.id)
+	function viewport:readInput(navigationEnabled)
+		return NativeD3D11.viewportInput(self.id, navigationEnabled)
 	end
 
 	function viewport:selectScreenRect(world, camera, width, height, gridScale, x1, y1, x2, y2)

@@ -97,8 +97,6 @@ LRESULT CALLBACK viewportWindowProc(HWND window, UINT message, WPARAM wParam, LP
 		ClipCursor(nullptr);
 		ReleaseCapture();
 		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-	} else if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN) {
-		SetFocus(window);
 	} else if (message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT
 		&& GetCapture() == window) {
 		if ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
@@ -107,14 +105,9 @@ LRESULT CALLBACK viewportWindowProc(HWND window, UINT message, WPARAM wParam, LP
 		}
 		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 		return TRUE;
-	} else if (message == WM_CAPTURECHANGED && viewport != nullptr) {
+	} else if (message == WM_CAPTURECHANGED && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {
 		ClipCursor(nullptr);
 		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-	} else if (message == WM_KILLFOCUS && viewport != nullptr
-		&& GetCapture() == window) {
-		ClipCursor(nullptr);
-		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-		ReleaseCapture();
 	} else if (message == WM_SIZE && viewport != nullptr) {
 		std::string error;
 		viewport->handleResize(LOWORD(lParam), HIWORD(lParam), error);

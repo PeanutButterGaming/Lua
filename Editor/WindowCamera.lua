@@ -110,9 +110,10 @@ function WindowCamera:build(parent)
 end
 
 local function updateCameraFromInput(view, cameraObject, deltaTime)
-	local input = view.viewport:readInput()
 	local mode = rawget(_G, "applicationMode")
-	if not cameraObject or (mode ~= "edit" and mode ~= "realtime") then return input end
+	local navigationEnabled = mode == "edit" or mode == "realtime"
+	local input = view.viewport:readInput(navigationEnabled)
+	if not cameraObject or not navigationEnabled then return input end
 
 	local transform = cameraObject.transform
 	local position = transform.position
