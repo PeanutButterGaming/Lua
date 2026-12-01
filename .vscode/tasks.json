@@ -1,0 +1,20 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "LuaRT: Run",
+      "type": "process",
+      "command": "${workspaceFolder}\\bin\\wluart.exe",
+      "args": ["${workspaceFolder}\\main.wlua"],
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "LuaRT: Build",
+      "type": "process",
+      "command": "${workspaceFolder}\\build.bat",
+      "group": "build",
+      "problemMatcher": []
+    }
+  ]
+}
