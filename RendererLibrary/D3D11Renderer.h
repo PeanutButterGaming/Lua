@@ -43,7 +43,8 @@ public:
 	HWND windowHandle() const noexcept;
 	bool render(VoxelWorld& world, const CameraState& camera, const LightState& light,
 		float globalVoxelGridScale, std::size_t meshRebuildBudget, bool wireframe,
-		double& framesPerSecond, double& frameTimeMilliseconds, std::string& error);
+		int antiAliasingSamples, double& framesPerSecond, double& frameTimeMilliseconds,
+		std::string& error);
 	bool compileShaders(std::string& error);
 	bool compileProjectShaders(std::string& error);
 	void setShaderMessage(std::string message);
@@ -53,6 +54,8 @@ public:
 private:
 	struct Impl;
 	explicit D3D11Viewport(std::unique_ptr<Impl> impl);
+	bool releaseTargets();
+	bool createTargets(int width, int height, std::string& error);
 	std::unique_ptr<Impl> impl_;
 };
 

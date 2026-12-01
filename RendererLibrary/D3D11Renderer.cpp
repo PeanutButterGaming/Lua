@@ -4,6 +4,8 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi.h>
+#include <dxgi1_3.h>
+#include <dxgidebug.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -11,9 +13,11 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
@@ -63,11 +67,71 @@ struct alignas(16) ViewConstants {
 	XMFLOAT4 viewportParams;
 };
 
+// D3D11 guarantees support up to 16384 texels per dimension.
+constexpr int MaxViewportDimension = 16384;
+
+std::string hresultText(HRESULT result) {
+	char* buffer = nullptr;
+	const DWORD length = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER
+		| FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+		static_cast<DWORD>(result), 0, reinterpret_cast<char*>(&buffer), 0, nullptr);
+	std::string text;
+	if (length != 0 && buffer != nullptr) {
+		text.assign(buffer, length);
+		while (!text.empty() && (text.back() == '\r' || text.back() == '\n'
+			|| text.back() == ' ' || text.back() == '\t')) {
+			text.pop_back();
+		}
+	}
+	if (buffer != nullptr) LocalFree(buffer);
+	return text;
+}
+
 std::string hresultMessage(const char* operation, HRESULT result) {
 	std::ostringstream stream;
 	stream << operation << " failed (HRESULT 0x" << std::hex
 		<< static_cast<unsigned long>(result) << ")";
+	const std::string text = hresultText(result);
+	if (!text.empty()) stream << ": " << text;
 	return stream.str();
+}
+
+void debugLog(const std::string& message) {
+	const std::string line = "[D3D11] " + message + "\n";
+	OutputDebugStringA(line.c_str());
+}
+
+bool isViewportMinimized(HWND window) {
+	const HWND root = GetAncestor(window, GA_ROOT);
+	return root != nullptr && IsIconic(root) != FALSE;
+}
+
+void logDxgiInfoQueue(const char* context) {
+	ComPtr<IDXGIInfoQueue> infoQueue;
+	if (FAILED(DXGIGetDebugInterface1(0, IID_PPV_ARGS(&infoQueue)))) return;
+	// DXGI_DEBUG_ALL without pulling in dxguid.lib.
+	static const GUID allMessages = {0xe48ae283, 0xda80, 0x490b,
+		{0x87, 0xe6, 0x43, 0xe9, 0xcf, 0x8c, 0x8c, 0x8c}};
+	const UINT64 count = infoQueue->GetNumStoredMessages(allMessages);
+	for (UINT64 index = 0; index < count; ++index) {
+		SIZE_T length = 0;
+		if (FAILED(infoQueue->GetMessage(allMessages, index, nullptr, &length))) continue;
+		std::vector<char> storage(length);
+		auto* message = reinterpret_cast<DXGI_INFO_QUEUE_MESSAGE*>(storage.data());
+		if (FAILED(infoQueue->GetMessage(allMessages, index, message, &length))) continue;
+		std::string text(context);
+		text += ": ";
+		if (message->pDescription != nullptr && message->DescriptionByteLength > 0) {
+			std::size_t descriptionLength = static_cast<std::size_t>(
+				message->DescriptionByteLength);
+			if (descriptionLength > 0 && message->pDescription[descriptionLength - 1] == '\0') {
+				--descriptionLength;
+			}
+			text.append(message->pDescription, descriptionLength);
+		}
+		debugLog(text);
+	}
+	infoQueue->ClearStoredMessages(allMessages);
 }
 
 LRESULT CALLBACK viewportWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -180,6 +244,12 @@ struct D3D11Viewport::Impl {
 	ComPtr<ID3D11RenderTargetView> renderTarget;
 	ComPtr<ID3D11Texture2D> depthTexture;
 	ComPtr<ID3D11DepthStencilView> depthView;
+	ComPtr<ID3D11Texture2D> backBuffer;
+	ComPtr<ID3D11Texture2D> msaaColorTexture;
+	ComPtr<ID3D11Texture2D> msaaDepthTexture;
+	ComPtr<ID3D11RenderTargetView> msaaRenderTarget;
+	ComPtr<ID3D11DepthStencilView> msaaDepthView;
+	int msaaSampleCount = 1;
 	ComPtr<ID3D11VertexShader> vertexShader;
 	ComPtr<ID3D11PixelShader> pixelShader;
 	ComPtr<ID3D11InputLayout> inputLayout;
@@ -192,6 +262,21 @@ struct D3D11Viewport::Impl {
 	bool spaceDown{};
 	ComPtr<ID3D11RasterizerState> wireframeRasterizer;
 	ComPtr<ID3D11GeometryShader> geometryShader;
+
+	// Serializes rendering with swap-chain resizing. All calls originate on the
+	// Lua/UI thread, but WM_SIZE is delivered synchronously from MoveWindow, so
+	// the two paths can otherwise overlap.
+	std::mutex mutex;
+	bool initialized{};
+	bool ignoreWmSize{};
+	bool needsResize{};
+	bool debugLayer{};
+	int pendingWidth{};
+	int pendingHeight{};
+	std::chrono::steady_clock::time_point lastResizeAttempt{};
+	UINT bufferCount{2};
+	DXGI_FORMAT format{DXGI_FORMAT_R8G8B8A8_UNORM};
+	UINT swapChainFlags{};
 
 	~Impl() {
 		if (window != nullptr && IsWindow(window)) {
@@ -239,33 +324,64 @@ std::unique_ptr<D3D11Viewport> D3D11Viewport::create(HWND parent, int width, int
 	D3D_FEATURE_LEVEL featureLevel{};
 	constexpr D3D_FEATURE_LEVEL featureLevels[] = {D3D_FEATURE_LEVEL_11_1,
 		D3D_FEATURE_LEVEL_11_0};
-	const auto createDeviceAndSwapChain = [&](DXGI_SWAP_CHAIN_DESC& description) {
+	const auto createDeviceAndSwapChain = [&](DXGI_SWAP_CHAIN_DESC& description,
+		UINT createFlags) {
+		impl->swapChain.Reset();
+		impl->device.Reset();
+		impl->context.Reset();
 		HRESULT result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
-			nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, featureLevels,
+			nullptr, createFlags, featureLevels,
 			static_cast<UINT>(std::size(featureLevels)), D3D11_SDK_VERSION, &description,
 			&impl->swapChain, &impl->device, &featureLevel, &impl->context);
 		if (result == E_INVALIDARG) {
+			impl->swapChain.Reset();
+			impl->device.Reset();
+			impl->context.Reset();
 			result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE,
-				nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &featureLevels[1], 1,
+				nullptr, createFlags, &featureLevels[1], 1,
 				D3D11_SDK_VERSION, &description, &impl->swapChain, &impl->device,
 				&featureLevel, &impl->context);
 		}
 		return result;
 	};
-	HRESULT result = createDeviceAndSwapChain(swapDesc);
+
+	const UINT baseFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+	HRESULT result = createDeviceAndSwapChain(swapDesc,
+		baseFlags | D3D11_CREATE_DEVICE_DEBUG);
+	impl->debugLayer = SUCCEEDED(result);
+	if (FAILED(result)) {
+		// The debug layer is optional; retry without it when it is unavailable
+		// or incompatible with the installed runtime.
+		result = createDeviceAndSwapChain(swapDesc, baseFlags);
+	}
 	if (FAILED(result) && (result == E_INVALIDARG || result == DXGI_ERROR_UNSUPPORTED
 		|| result == DXGI_ERROR_INVALID_CALL)) {
-		impl->swapChain.Reset();
-		impl->context.Reset();
-		impl->device.Reset();
+		// Flip-model swap chains require Windows 8+/WDDM 1.2; fall back to the
+		// legacy blt model on older configurations.
 		swapDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 		swapDesc.BufferDesc.RefreshRate.Numerator = 60;
 		swapDesc.BufferDesc.RefreshRate.Denominator = 1;
-		result = createDeviceAndSwapChain(swapDesc);
+		result = createDeviceAndSwapChain(swapDesc,
+			impl->debugLayer ? baseFlags | D3D11_CREATE_DEVICE_DEBUG : baseFlags);
 	}
 	if (FAILED(result)) {
 		error = hresultMessage("D3D11CreateDeviceAndSwapChain", result);
+		debugLog(error);
+		logDxgiInfoQueue("D3D11CreateDeviceAndSwapChain");
 		return nullptr;
+	}
+	impl->bufferCount = swapDesc.BufferCount;
+	impl->format = swapDesc.BufferDesc.Format;
+	impl->swapChainFlags = swapDesc.Flags;
+	{
+		std::ostringstream message;
+		message << "Created viewport window=0x" << std::hex
+			<< reinterpret_cast<std::uintptr_t>(impl->window) << std::dec
+			<< " size=" << impl->width << "x" << impl->height
+			<< " buffers=" << impl->bufferCount
+			<< " swapEffect=" << static_cast<int>(swapDesc.SwapEffect)
+			<< " debugLayer=" << (impl->debugLayer ? "on" : "off");
+		debugLog(message.str());
 	}
 
 	auto viewport = std::unique_ptr<D3D11Viewport>(
@@ -273,10 +389,11 @@ std::unique_ptr<D3D11Viewport> D3D11Viewport::create(HWND parent, int width, int
 	SetWindowLongPtrW(viewport->impl_->window, GWLP_USERDATA,
 		reinterpret_cast<LONG_PTR>(viewport.get()));
 	if (!viewport->compileShaders(error)
-		|| !viewport->handleResize(viewport->impl_->width,
+		|| !viewport->createTargets(viewport->impl_->width,
 			viewport->impl_->height, error)) {
 		return nullptr;
 	}
+	viewport->impl_->initialized = true;
 	ShowWindow(viewport->impl_->window, SW_SHOW);
 	return viewport;
 }
@@ -292,40 +409,93 @@ bool D3D11Viewport::resize(int width, int height, std::string& error) {
 		error = "The D3D11 viewport is not initialized";
 		return false;
 	}
-	const int safeWidth = std::max(width, 1);
-	const int safeHeight = std::max(height, 1);
-	if (!MoveWindow(impl_->window, 0, 0, safeWidth, safeHeight, TRUE)) {
+	if (!IsWindow(impl_->window)) {
+		error = "The D3D11 viewport window is no longer valid";
+		debugLog(error);
+		return false;
+	}
+	if (width <= 0 || height <= 0) {
+		// Layout passes can briefly report zero-sized parents while a dock is
+		// hidden or minimized. Keep the existing swap chain instead of asking
+		// DXGI to resize to an invalid size.
+		impl_->needsResize = true;
+		debugLog("Deferred resize with invalid viewport dimensions");
+		return true;
+	}
+	const int safeWidth = std::clamp(width, 1, MaxViewportDimension);
+	const int safeHeight = std::clamp(height, 1, MaxViewportDimension);
+	if (isViewportMinimized(impl_->window)
+		|| !IsWindowVisible(impl_->window)) {
+		impl_->pendingWidth = safeWidth;
+		impl_->pendingHeight = safeHeight;
+		impl_->needsResize = true;
+		debugLog("Deferred resize while viewport is minimized or hidden");
+		return true;
+	}
+	if (!impl_->needsResize && impl_->width == safeWidth
+		&& impl_->height == safeHeight && impl_->renderTarget) {
+		return true;
+	}
+
+	// MoveWindow delivers WM_SIZE synchronously. Ignore that nested notification
+	// and perform exactly one buffer resize below; this coalesces the duplicate
+	// resize events produced by the layout code and the window procedure.
+	impl_->ignoreWmSize = true;
+	const BOOL moved = MoveWindow(impl_->window, 0, 0, safeWidth, safeHeight, TRUE);
+	impl_->ignoreWmSize = false;
+	if (!moved) {
 		error = "Could not resize the D3D11 viewport window";
+		debugLog(error);
 		return false;
 	}
 	return handleResize(safeWidth, safeHeight, error);
 }
 
-bool D3D11Viewport::handleResize(int width, int height, std::string& error) {
-	if (!impl_ || width <= 0 || height <= 0) return true;
-	if (impl_->width == width && impl_->height == height && impl_->renderTarget) return true;
-	impl_->width = width;
-	impl_->height = height;
-	impl_->context->OMSetRenderTargets(0, nullptr, nullptr);
+bool D3D11Viewport::releaseTargets() {
+	if (!impl_) return false;
+	// ResizeBuffers fails with DXGI_ERROR_INVALID_CALL (0x887A0001) while any
+	// reference to a swap-chain back buffer is alive. The immediate context can
+	// hold an indirect reference through a bound render target or shader
+	// resource, and Impl::backBuffer is a direct cached reference.
+	if (impl_->context) {
+		impl_->context->OMSetRenderTargets(0, nullptr, nullptr);
+		impl_->context->ClearState();
+		impl_->context->Flush();
+	}
 	impl_->renderTarget.Reset();
 	impl_->depthView.Reset();
 	impl_->depthTexture.Reset();
-	HRESULT result = impl_->swapChain->ResizeBuffers(0, static_cast<UINT>(width),
-		static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, 0);
-	if (FAILED(result)) {
-		error = hresultMessage("IDXGISwapChain::ResizeBuffers", result);
+	impl_->backBuffer.Reset();
+	impl_->msaaRenderTarget.Reset();
+	impl_->msaaDepthView.Reset();
+	impl_->msaaColorTexture.Reset();
+	impl_->msaaDepthTexture.Reset();
+	// Force the render path to recreate its multisample targets at the new size.
+	impl_->msaaSampleCount = 0;
+	debugLog("Released swap-chain render targets");
+	return true;
+}
+
+bool D3D11Viewport::createTargets(int width, int height, std::string& error) {
+	if (!impl_ || !impl_->swapChain || !impl_->device || !impl_->context) {
+		error = "The D3D11 viewport is not initialized";
 		return false;
 	}
 	ComPtr<ID3D11Texture2D> backBuffer;
-	result = impl_->swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
+	HRESULT result = impl_->swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer));
 	if (FAILED(result)) {
 		error = hresultMessage("IDXGISwapChain::GetBuffer", result);
+		debugLog(error);
+		logDxgiInfoQueue("GetBuffer");
 		return false;
 	}
+
+	ComPtr<ID3D11RenderTargetView> renderTarget;
 	result = impl_->device->CreateRenderTargetView(backBuffer.Get(), nullptr,
-		&impl_->renderTarget);
+		&renderTarget);
 	if (FAILED(result)) {
 		error = hresultMessage("CreateRenderTargetView", result);
+		debugLog(error);
 		return false;
 	}
 
@@ -338,17 +508,26 @@ bool D3D11Viewport::handleResize(int width, int height, std::string& error) {
 	depthDesc.SampleDesc.Count = 1;
 	depthDesc.Usage = D3D11_USAGE_DEFAULT;
 	depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-	result = impl_->device->CreateTexture2D(&depthDesc, nullptr, &impl_->depthTexture);
+	ComPtr<ID3D11Texture2D> depthTexture;
+	result = impl_->device->CreateTexture2D(&depthDesc, nullptr, &depthTexture);
 	if (FAILED(result)) {
 		error = hresultMessage("CreateTexture2D(depth)", result);
+		debugLog(error);
 		return false;
 	}
-	result = impl_->device->CreateDepthStencilView(impl_->depthTexture.Get(), nullptr,
-		&impl_->depthView);
+	ComPtr<ID3D11DepthStencilView> depthView;
+	result = impl_->device->CreateDepthStencilView(depthTexture.Get(), nullptr,
+		&depthView);
 	if (FAILED(result)) {
 		error = hresultMessage("CreateDepthStencilView", result);
+		debugLog(error);
 		return false;
 	}
+
+	impl_->backBuffer = backBuffer;
+	impl_->renderTarget = renderTarget;
+	impl_->depthTexture = depthTexture;
+	impl_->depthView = depthView;
 
 	D3D11_VIEWPORT viewport{};
 	viewport.Width = static_cast<float>(width);
@@ -358,6 +537,99 @@ bool D3D11Viewport::handleResize(int width, int height, std::string& error) {
 	impl_->context->RSSetViewports(1, &viewport);
 	impl_->context->OMSetRenderTargets(1, impl_->renderTarget.GetAddressOf(),
 		impl_->depthView.Get());
+	return true;
+}
+
+bool D3D11Viewport::handleResize(int width, int height, std::string& error) {
+	if (!impl_) return true;
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	if (impl_->ignoreWmSize) return true;
+	if (!impl_->swapChain || !impl_->device || !impl_->context) {
+		// Renderer initialization has not finished yet.
+		return true;
+	}
+	if (width <= 0 || height <= 0) {
+		impl_->needsResize = true;
+		debugLog("Deferred resize with invalid viewport dimensions");
+		return true;
+	}
+	if (impl_->window == nullptr || !IsWindow(impl_->window)) {
+		error = "The D3D11 viewport window is no longer valid";
+		debugLog(error);
+		return false;
+	}
+	if (isViewportMinimized(impl_->window) || !IsWindowVisible(impl_->window)) {
+		// Keep the target size and retry once the viewport is shown again.
+		impl_->pendingWidth = width;
+		impl_->pendingHeight = height;
+		impl_->needsResize = true;
+		debugLog("Deferred resize while viewport is minimized or hidden");
+		return true;
+	}
+
+	const int maxDimension = MaxViewportDimension;
+	const int safeWidth = std::clamp(width, 1, maxDimension);
+	const int safeHeight = std::clamp(height, 1, maxDimension);
+	if (impl_->width == safeWidth && impl_->height == safeHeight
+		&& impl_->renderTarget) {
+		// The deferred target matches the live swap chain; nothing to recreate.
+		impl_->needsResize = false;
+		impl_->pendingWidth = 0;
+		impl_->pendingHeight = 0;
+		return true;
+	}
+
+	const int previousWidth = impl_->width;
+	const int previousHeight = impl_->height;
+	{
+		std::ostringstream message;
+		message << "Resizing viewport " << previousWidth << "x" << previousHeight
+			<< " -> " << safeWidth << "x" << safeHeight;
+		debugLog(message.str());
+	}
+
+	// ResizeBuffers requires that every reference to the swap-chain buffers has
+	// been released, including the cached back-buffer texture.
+	releaseTargets();
+
+	const UINT bufferCount = impl_->bufferCount > 0 ? impl_->bufferCount : 2;
+	HRESULT result = impl_->swapChain->ResizeBuffers(bufferCount,
+		static_cast<UINT>(safeWidth), static_cast<UINT>(safeHeight),
+		impl_->format, impl_->swapChainFlags);
+	if (FAILED(result)) {
+		error = hresultMessage("IDXGISwapChain::ResizeBuffers", result);
+		debugLog(error);
+		logDxgiInfoQueue("ResizeBuffers");
+		impl_->pendingWidth = safeWidth;
+		impl_->pendingHeight = safeHeight;
+		impl_->needsResize = true;
+
+		// Try to restore the previous back buffer so a transient failure does
+		// not leave the viewport permanently blank.
+		if (previousWidth > 0 && previousHeight > 0) {
+			std::string restoreError;
+			if (createTargets(previousWidth, previousHeight, restoreError)) {
+				debugLog("Restored previous render targets after resize failure");
+			} else {
+				debugLog("Could not restore render targets after resize failure: "
+					+ restoreError);
+			}
+		}
+		return false;
+	}
+
+	impl_->width = safeWidth;
+	impl_->height = safeHeight;
+	impl_->pendingWidth = 0;
+	impl_->pendingHeight = 0;
+	impl_->needsResize = false;
+	if (!createTargets(safeWidth, safeHeight, error)) {
+		impl_->needsResize = true;
+		impl_->pendingWidth = safeWidth;
+		impl_->pendingHeight = safeHeight;
+		return false;
+	}
+	debugLog("Viewport resize complete");
 	return true;
 }
 
@@ -570,9 +842,23 @@ std::string D3D11Viewport::takeShaderMessage() {
 
 bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	const LightState& light, float globalVoxelGridScale, std::size_t meshRebuildBudget,
-	bool wireframe, double& framesPerSecond, double& frameTimeMilliseconds,
+	bool wireframe, int antiAliasingSamples, double& framesPerSecond, double& frameTimeMilliseconds,
 	std::string& error) {
 	if (!impl_) return true;
+	if (!impl_->initialized) return true;
+	// A resize may have been deferred while the viewport was hidden or
+	// minimized. Retry at most a few times per second once it is visible again.
+	if (impl_->needsResize && impl_->pendingWidth > 0 && impl_->pendingHeight > 0) {
+		const auto now = std::chrono::steady_clock::now();
+		if (now - impl_->lastResizeAttempt >= std::chrono::milliseconds(250)) {
+			impl_->lastResizeAttempt = now;
+			std::string resizeError;
+			if (!handleResize(impl_->pendingWidth, impl_->pendingHeight, resizeError)) {
+				debugLog("Deferred resize retry failed: " + resizeError);
+			}
+		}
+	}
+	std::lock_guard<std::mutex> lock(impl_->mutex);
 	const auto frameStart = std::chrono::steady_clock::now();
 	if (!std::isfinite(globalVoxelGridScale) || globalVoxelGridScale <= 0.0f) {
 		error = "globalVoxelGridScale must be positive and finite";
@@ -601,12 +887,94 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	}
 	if (!impl_->renderTarget) return true;
 	world.rebuildDirtyMeshes(meshRebuildBudget);
+	const int msaaSamples = antiAliasingSamples > 1 ? antiAliasingSamples : 1;
+	const bool useMsaa = msaaSamples > 1;
+	ID3D11RenderTargetView* renderTargetView = impl_->renderTarget.Get();
+	ID3D11DepthStencilView* depthTargetView = impl_->depthView.Get();
+	if (impl_->msaaSampleCount != msaaSamples) {
+		impl_->msaaSampleCount = msaaSamples;
+		impl_->msaaRenderTarget.Reset();
+		impl_->msaaDepthView.Reset();
+		impl_->msaaColorTexture.Reset();
+		impl_->msaaDepthTexture.Reset();
+		D3D11_RASTERIZER_DESC rasterDesc{};
+		rasterDesc.FillMode = D3D11_FILL_SOLID;
+		rasterDesc.CullMode = D3D11_CULL_NONE;
+		rasterDesc.DepthClipEnable = TRUE;
+		rasterDesc.MultisampleEnable = useMsaa;
+		HRESULT rasterResult = impl_->device->CreateRasterizerState(&rasterDesc, &impl_->rasterizer);
+		if (FAILED(rasterResult)) {
+			error = hresultMessage("CreateRasterizerState(MSAA)", rasterResult);
+			return false;
+		}
+		rasterDesc.FillMode = D3D11_FILL_WIREFRAME;
+		rasterDesc.MultisampleEnable = useMsaa;
+		HRESULT wireframeRasterResult = impl_->device->CreateRasterizerState(&rasterDesc, &impl_->wireframeRasterizer);
+		if (FAILED(wireframeRasterResult)) {
+			error = hresultMessage("CreateRasterizerState(wireframe, MSAA)", wireframeRasterResult);
+			return false;
+		}
+		if (useMsaa) {
+			D3D11_TEXTURE2D_DESC msaaColorDesc{};
+			msaaColorDesc.Width = static_cast<UINT>(impl_->width);
+			msaaColorDesc.Height = static_cast<UINT>(impl_->height);
+			msaaColorDesc.MipLevels = 1;
+			msaaColorDesc.ArraySize = 1;
+			msaaColorDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			msaaColorDesc.SampleDesc.Count = static_cast<UINT>(msaaSamples);
+			msaaColorDesc.Usage = D3D11_USAGE_DEFAULT;
+			msaaColorDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+			HRESULT msaaColorResult = impl_->device->CreateTexture2D(&msaaColorDesc, nullptr,
+				&impl_->msaaColorTexture);
+			if (FAILED(msaaColorResult)) {
+				error = hresultMessage("CreateTexture2D(MSAA color)", msaaColorResult);
+				return false;
+			}
+			D3D11_RENDER_TARGET_VIEW_DESC msaaRenderTargetDesc{};
+			msaaRenderTargetDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			msaaRenderTargetDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+			HRESULT msaaRenderTargetResult = impl_->device->CreateRenderTargetView(
+				impl_->msaaColorTexture.Get(), &msaaRenderTargetDesc, &impl_->msaaRenderTarget);
+			if (FAILED(msaaRenderTargetResult)) {
+				error = hresultMessage("CreateRenderTargetView(MSAA)", msaaRenderTargetResult);
+				return false;
+			}
+			D3D11_TEXTURE2D_DESC msaaDepthDesc{};
+			msaaDepthDesc.Width = static_cast<UINT>(impl_->width);
+			msaaDepthDesc.Height = static_cast<UINT>(impl_->height);
+			msaaDepthDesc.MipLevels = 1;
+			msaaDepthDesc.ArraySize = 1;
+			msaaDepthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+			msaaDepthDesc.SampleDesc.Count = static_cast<UINT>(msaaSamples);
+			msaaDepthDesc.Usage = D3D11_USAGE_DEFAULT;
+			msaaDepthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+			HRESULT msaaDepthResult = impl_->device->CreateTexture2D(&msaaDepthDesc, nullptr,
+				&impl_->msaaDepthTexture);
+			if (FAILED(msaaDepthResult)) {
+				error = hresultMessage("CreateTexture2D(MSAA depth)", msaaDepthResult);
+				return false;
+			}
+			D3D11_DEPTH_STENCIL_VIEW_DESC msaaDepthViewDesc{};
+			msaaDepthViewDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+			msaaDepthViewDesc.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+			HRESULT msaaDepthViewResult = impl_->device->CreateDepthStencilView(
+				impl_->msaaDepthTexture.Get(), &msaaDepthViewDesc, &impl_->msaaDepthView);
+			if (FAILED(msaaDepthViewResult)) {
+				error = hresultMessage("CreateDepthStencilView(MSAA)", msaaDepthViewResult);
+				return false;
+			}
+		}
+		if (useMsaa) {
+			renderTargetView = impl_->msaaRenderTarget.Get();
+			depthTargetView = impl_->msaaDepthView.Get();
+		}
+	}
+	if (renderTargetView == nullptr || depthTargetView == nullptr) return true;
 	const float clearColor[] = {0.07f, 0.08f, 0.1f, 1.0f};
-	impl_->context->ClearRenderTargetView(impl_->renderTarget.Get(), clearColor);
-	impl_->context->ClearDepthStencilView(impl_->depthView.Get(),
+	impl_->context->ClearRenderTargetView(renderTargetView, clearColor);
+	impl_->context->ClearDepthStencilView(depthTargetView,
 		D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
-	impl_->context->OMSetRenderTargets(1, impl_->renderTarget.GetAddressOf(),
-		impl_->depthView.Get());
+	impl_->context->OMSetRenderTargets(1, &renderTargetView, depthTargetView);
 	impl_->context->OMSetDepthStencilState(impl_->depthStencil.Get(), 0);
 	impl_->context->RSSetState(wireframe ? impl_->wireframeRasterizer.Get()
 		: impl_->rasterizer.Get());
@@ -715,6 +1083,11 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		}
 	}
 
+	if (msaaSamples > 1) {
+		// [CHANGE 001-03] Anti-aliasing: resolve the multisample target into the back buffer
+		impl_->context->ResolveSubresource(impl_->backBuffer.Get(), 0, impl_->msaaColorTexture.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+	}
+
 	const HRESULT presentResult = impl_->swapChain->Present(1, 0);
 	if (FAILED(presentResult)) {
 		error = hresultMessage("IDXGISwapChain::Present", presentResult);
@@ -735,12 +1108,14 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 
 void D3D11Viewport::destroy() noexcept {
 	if (!impl_) return;
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	debugLog("Destroying viewport");
+	impl_->initialized = false;
+	impl_->needsResize = false;
+	releaseTargets();
 	impl_->gpuMeshes.clear();
 	impl_->context.Reset();
 	impl_->swapChain.Reset();
-	impl_->renderTarget.Reset();
-	impl_->depthView.Reset();
-	impl_->depthTexture.Reset();
 	impl_->inputLayout.Reset();
 	impl_->vertexShader.Reset();
 	impl_->pixelShader.Reset();
@@ -753,6 +1128,7 @@ void D3D11Viewport::destroy() noexcept {
 		DestroyWindow(impl_->window);
 		impl_->window = nullptr;
 	}
+	debugLog("Viewport destroyed");
 }
 
 }

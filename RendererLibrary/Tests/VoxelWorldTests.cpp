@@ -2,20 +2,99 @@
 #include "../Morton.h"
 #include "../RenderingPhysics.h"
 #include "../Spacetime.h"
+#include "../D3D11Renderer.h"
 
 #include <cassert>
 #include <cmath>
 #include <complex>
 #include <cstdint>
+#include <filesystem>
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <string>
 
 using RendererLibrary::ChunkKey;
 using RendererLibrary::ChunkSize;
 using RendererLibrary::Mesh;
 using RendererLibrary::RayHit;
 using RendererLibrary::VoxelWorld;
+
+namespace {
+
+// Regression test for the DXGI_ERROR_INVALID_CALL (0x887A0001) resize failure:
+// a cached reference to swap-chain buffer 0 used to remain alive when
+// ResizeBuffers was called for the second time.
+bool runViewportLifecycleTest() {
+	const wchar_t* className = L"VoxelViewportLifecycleTest";
+	WNDCLASSEXW windowClass{};
+	windowClass.cbSize = sizeof(windowClass);
+	windowClass.lpfnWndProc = DefWindowProcW;
+	windowClass.hInstance = GetModuleHandleW(nullptr);
+	windowClass.lpszClassName = className;
+	if (!RegisterClassExW(&windowClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+		std::cerr << "Could not register the viewport lifecycle test window class\n";
+		return false;
+	}
+	HWND parent = CreateWindowExW(0, className, L"Viewport lifecycle test",
+		WS_OVERLAPPEDWINDOW, 100, 100, 900, 700, nullptr, nullptr,
+		windowClass.hInstance, nullptr);
+	if (parent == nullptr) {
+		std::cerr << "Could not create the viewport lifecycle test parent window\n";
+		return false;
+	}
+	ShowWindow(parent, SW_SHOWNA);
+	UpdateWindow(parent);
+
+	const auto shaderPath = std::filesystem::absolute(
+		std::filesystem::path(__FILE__)).parent_path().parent_path()
+		/ L"VoxelRenderer.hlsl";
+	std::string error;
+	auto viewport = RendererLibrary::D3D11Viewport::create(parent, 400, 300,
+		shaderPath.wstring(), error);
+	if (!viewport) {
+		std::cout << "Viewport lifecycle test skipped (no D3D11 device): "
+			<< error << "\n";
+		DestroyWindow(parent);
+		return true;
+	}
+
+	bool ok = true;
+	const auto expectResize = [&](int width, int height) {
+		std::string resizeError;
+		if (!viewport->resize(width, height, resizeError)) {
+			std::cerr << "Viewport resize " << width << "x" << height
+				<< " failed: " << resizeError << "\n";
+			ok = false;
+		}
+	};
+
+	// The first post-create resize is the exact sequence that previously failed
+	// because the initial back-buffer texture was still referenced.
+	expectResize(500, 320);
+	expectResize(640, 480);
+	expectResize(300, 200);
+	expectResize(800, 600);
+	expectResize(0, 0);       // invalid dimensions are deferred
+	expectResize(800, 600);
+
+	ShowWindow(parent, SW_HIDE);
+	expectResize(720, 540);   // deferred while hidden
+	ShowWindow(parent, SW_SHOWNA);
+	expectResize(720, 540);
+
+	ShowWindow(parent, SW_MINIMIZE);
+	expectResize(600, 400);   // deferred while minimized
+	ShowWindow(parent, SW_RESTORE);
+	expectResize(600, 400);
+
+	viewport->destroy();
+	viewport.reset();
+	DestroyWindow(parent);
+	return ok;
+}
+
+}
 
 int main() {
 	{
@@ -215,6 +294,8 @@ int main() {
 		assert(hit.material == 3 && hit.x == -1 && hit.distance == 2.0);
 		assert(!world.castRay({-3.0, 0.5, 0.5}, {0.0, 0.0, 0.0}, 4.0, hit));
 	}
+
+	if (!runViewportLifecycleTest()) return 1;
 
 	std::cout << "C++ voxel, Morton, optical physics and photodetection checks passed\n";
 	return 0;

@@ -57,7 +57,8 @@ _G.SceneManager = SceneManager
 
 local info = {
     name = "Core Lua",
-    version = "Core L0.0.1"
+    -- [CHANGE 001-15] Deterministic Settings.save ordering (research item 001-15)
+    version = "Core L0.0.5"
 }
 
 _G.info = info
@@ -97,7 +98,8 @@ function createDockableWindow(config)
 end
 
 function updateLogic(deltaTime)
-    SceneManager.update(deltaTime)
+    -- [CHANGE 001-19] Clamp frame delta time before scene update (research item 001-19)
+    SceneManager.update(math.min(deltaTime, 0.1))
 end
 
 function init()

@@ -56,6 +56,7 @@
 	</ClCompile>
 	<Link>
 	  <SubSystem>Console</SubSystem>
+	  <AdditionalDependencies>d3d11.lib;dxgi.lib;d3dcompiler.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
 	</Link>
 	<PostBuildEvent>
 	  <Command>"$(TargetPath)"</Command>
@@ -82,9 +83,11 @@
   </ItemDefinitionGroup>
   <ItemGroup>
 	<ClCompile Include="VoxelWorldTests.cpp" />
+	<ClCompile Include="..\D3D11Renderer.cpp" />
 	<ClCompile Include="..\VoxelWorld.cpp" />
   </ItemGroup>
   <ItemGroup>
+	<ClInclude Include="..\D3D11Renderer.h" />
 	<ClInclude Include="..\Morton.h" />
 	<ClInclude Include="..\RenderingPhysics.h" />
 	<ClInclude Include="..\Spacetime.h" />

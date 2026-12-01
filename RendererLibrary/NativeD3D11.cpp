@@ -71,7 +71,8 @@ void readCameraVector(lua_State* state, int cameraIndex, const char* field,
 	lua_getfield(state, cameraIndex, field);
 	if (lua_istable(state, -1)) {
 		for (int component = 0; component < 3; ++component) {
-			result[component] = checkVectorComponent(state, -1, component + 1);
+			const double value = checkVectorComponent(state, -1, component + 1);
+			result[component] = std::isfinite(value) ? value : defaults[component];
 		}
 	} else {
 		for (int component = 0; component < 3; ++component) {
@@ -130,7 +131,9 @@ RendererLibrary::LightState readLight(lua_State* state, int index) {
 	}
 	lua_getfield(state, lightIndex, "radiantIntensity");
 	if (!lua_isnil(state, -1)) {
-		light.radiantIntensity = static_cast<float>(luaL_checknumber(state, -1));
+		const lua_Number radiantIntensity = luaL_checknumber(state, -1);
+		light.radiantIntensity = static_cast<float>(
+			std::isfinite(radiantIntensity) ? radiantIntensity : light.radiantIntensity);
 	}
 	lua_pop(state, 1);
 	return light;
@@ -341,6 +344,14 @@ int raiseWindow(lua_State* state) {
 	return 1;
 }
 
+int lowerViewport(lua_State* state) {
+	auto& viewport = checkViewport(state, 1);
+	const BOOL lowered = SetWindowPos(viewport.viewport->windowHandle(), HWND_BOTTOM,
+		0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	lua_pushboolean(state, lowered != FALSE);
+	return 1;
+}
+
 int openModelFile(lua_State* state) {
 	std::vector<wchar_t> path(32768, L'\0');
 	OPENFILENAMEW dialog{};
@@ -375,11 +386,19 @@ int openModelFile(lua_State* state) {
 int resizeViewport(lua_State* state) {
 	auto& viewport = checkViewport(state, 1);
 	std::string error;
-	if (!viewport.viewport->resize(static_cast<int>(luaL_checkinteger(state, 2)),
-		static_cast<int>(luaL_checkinteger(state, 3)), error)) {
-		return luaL_error(state, "%s", error.c_str());
+	const bool resized = viewport.viewport->resize(
+		static_cast<int>(luaL_checkinteger(state, 2)),
+		static_cast<int>(luaL_checkinteger(state, 3)), error);
+	// A resize failure is recoverable: the renderer keeps its previous targets
+	// (or skips rendering until the next layout pass) instead of terminating the
+	// host application.
+	lua_pushboolean(state, resized);
+	if (resized) {
+		lua_pushnil(state);
+	} else {
+		lua_pushlstring(state, error.data(), error.size());
 	}
-	return 0;
+	return 2;
 }
 
 bool isApplicationForeground(HWND window) {
@@ -390,10 +409,11 @@ bool isApplicationForeground(HWND window) {
 bool isPointerOverViewport(HWND window, POINT& clientPointer) {
 	POINT screenPointer{};
 	if (!GetCursorPos(&screenPointer)) return false;
-	const HWND under = WindowFromPoint(screenPointer);
-	if (under != window && !IsChild(window, under)) return false;
 	clientPointer = screenPointer;
-	return ScreenToClient(window, &clientPointer) != FALSE;
+	if (!ScreenToClient(window, &clientPointer)) return false;
+	RECT client{};
+	if (!GetClientRect(window, &client)) return false;
+	return PtInRect(&client, clientPointer) != FALSE;
 }
 
 void clipCursorToWindow(HWND window) {
@@ -519,7 +539,7 @@ int viewportInput(lua_State* state) {
 	const bool collectingSelection = leftButtonDown && !viewport.mouseLook
 		&& GetCapture() != window && pointerOverViewport;
 
-	lua_createtable(state, 0, 18);
+	lua_createtable(state, 0, 17);
 	lua_pushboolean(state, keyboardActive); lua_setfield(state, -2, "active");
 	lua_pushboolean(state, keyboardActive && keyForward); lua_setfield(state, -2, "forward");
 	lua_pushboolean(state, keyboardActive && keyBackward); lua_setfield(state, -2, "backward");
@@ -549,12 +569,14 @@ int renderViewport(lua_State* state) {
 	const lua_Integer rebuildBudget = luaL_optinteger(state, 6, 2);
 	luaL_argcheck(state, rebuildBudget >= 0, 6, "mesh rebuild budget must be non-negative");
 	const bool wireframe = lua_toboolean(state, 7) != 0;
+	const lua_Integer antiAliasingSamples = luaL_optinteger(state, 8, 1);
+	luaL_argcheck(state, antiAliasingSamples >= 1, 8, "anti-aliasing sample count must be at least 1");
 	double framesPerSecond = 0.0;
 	double frameTimeMilliseconds = 0.0;
 	std::string error;
 	if (!viewport.viewport->render(world->value, camera, light, voxelScale,
-		static_cast<std::size_t>(rebuildBudget), wireframe, framesPerSecond,
-		frameTimeMilliseconds, error)) {
+		static_cast<std::size_t>(rebuildBudget), wireframe, static_cast<int>(antiAliasingSamples),
+		framesPerSecond, frameTimeMilliseconds, error)) {
 		return luaL_error(state, "%s", error.c_str());
 	}
 	lua_pushnumber(state, framesPerSecond);
@@ -599,6 +621,7 @@ const luaL_Reg worldMethods[] = {
 const luaL_Reg moduleFunctions[] = {
 	{"createWorld", createWorld},
 	{"raiseWindow", raiseWindow},
+	{"lowerViewport", lowerViewport},
 	{"openModelFile", openModelFile},
 	{"createViewport", createViewport},
 	{"resizeViewport", resizeViewport},

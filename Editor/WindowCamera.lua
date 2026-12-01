@@ -99,6 +99,7 @@ function WindowCamera:build(parent)
 	view.resize = function()
 		if view.viewport then
 			view.viewport:resize(parent.width, parent.height)
+			view.viewport:sendToBack()
 			view.wireframeButton.x = math.max(8, parent.width - 128)
 			view.selectionStatus.y = math.max(40, parent.height - 26)
 		end
@@ -223,6 +224,7 @@ function WindowCamera:updateViews(views)
 			local ok, fps, frameTimeMilliseconds = xpcall(function()
 				return view.viewport:update(world, camera, lightRay, gridScale, view.wireframe)
 			end, debug.traceback)
+			if ok then view.viewport:sendToBack() end
 			if not ok then
 				Logger.error("Viewport render failed:\n" .. tostring(fps))
 			elseif view.windowInstance and Settings.get("showFrameStatistics") then

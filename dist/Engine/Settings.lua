@@ -5,6 +5,8 @@ local defaults = {
 	cameraLookSensitivity = 0.12,
 	meshRebuildChunksPerFrame = 2,
 	showFrameStatistics = true,
+	-- [CHANGE 001-03] Anti-aliasing: viewport MSAA supersampling setting (research item 001-03)
+	antiAliasing = false,
 	realtimeRenderMode = "solid",
 	bakedRenderMode = "solid",
 	projectName = "Core Lua",
@@ -42,6 +44,7 @@ local keySections = {
 		cameralooksensitivity = "cameraLookSensitivity",
 		meshrebuildchunksperframe = "meshRebuildChunksPerFrame",
 		showframestatistics = "showFrameStatistics",
+		antialias = "antiAliasing",
 		realtimerendermode = "realtimeRenderMode",
 		bakedrendermode = "bakedRenderMode"},
 	project = {projectname = "projectName",
@@ -106,6 +109,9 @@ local function validate(key, value)
 	elseif key == "realtimeRenderMode" or key == "bakedRenderMode" then
 		assert(value == "solid" or value == "wireframe",
 			key .. " must be solid or wireframe")
+	elseif key == "antiAliasing" then
+		assert(type(value) == "boolean", key .. " must be a boolean")
+		assert(value == true or value == false, key .. " must be true or false")
 	elseif key:match("SpatialMode$") then
 		assert(value == "continuous" or value == "quantized" or value == "adaptive",
 			key .. " must be continuous, quantized, or adaptive")
@@ -190,6 +196,8 @@ function Settings.save()
 		"showFrameStatistics=" .. tostring(values.showFrameStatistics),
 		"realtimeRenderMode=" .. values.realtimeRenderMode,
 		"bakedRenderMode=" .. values.bakedRenderMode,
+		-- [CHANGE 001-03] Anti-aliasing: persisted under [Render]
+		"antiAliasing=" .. tostring(values.antiAliasing),
 		"",
 		"[Project]",
 		"projectName=" .. values.projectName,
@@ -201,13 +209,18 @@ function Settings.save()
 		"detectionEfficiency=" .. tostring(values.detectionEfficiency),
 		"spectralSensitivity=" .. tostring(values.spectralSensitivity)
 	}
+	local physicalKeyOrder = {
+		"SpatialMode", "SpatialResolution", "SpatialQuantization", "SamplesPerVolume",
+		"SamplesPerPixel", "SecondaryRayBudget", "MaximumCalculationDensity", "AdaptiveResolution",
+		"InterpolationMode", "CalculationUpdateRate", "MemoryBudgetMB",
+	}
 	for _, entry in ipairs({
 		{section = "RealTimeRender", prefix = "realtime"},
 		{section = "BakedRender", prefix = "baked"}
 	}) do
 		output[#output + 1] = ""
 		output[#output + 1] = "[" .. entry.section .. "]"
-		for suffix in pairs(physicalDefaults) do
+		for _, suffix in ipairs(physicalKeyOrder) do
 			output[#output + 1] = suffix .. "=" .. tostring(values[entry.prefix .. suffix])
 		end
 	end

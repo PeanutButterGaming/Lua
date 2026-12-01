@@ -62,14 +62,30 @@ function D3D11.createViewport(parent)
 	local viewport = {id = id}
 
 	function viewport:resize(width, height)
-		NativeD3D11.resizeViewport(
+		if not self.id then return true end
+		if width < 1 or height < 1 then
+			-- Hidden/minimized docks briefly report zero-sized content. Keep the
+			-- existing swap chain until the next valid layout pass.
+			return true
+		end
+		local resized, resizeError = NativeD3D11.resizeViewport(
 			self.id,
-			math.max(1, width),
-			math.max(1, height)
+			width,
+			height
 		)
+		if not resized then
+			Logger.error("Viewport resize failed: " .. tostring(resizeError))
+		end
+		return resized
+	end
+
+	function viewport:sendToBack()
+		if not self.id then return false end
+		return NativeD3D11.lowerViewport(self.id)
 	end
 
 	function viewport:readInput(navigationEnabled)
+		if not self.id then return {} end
 		return NativeD3D11.viewportInput(self.id, navigationEnabled)
 	end
 
@@ -78,9 +94,12 @@ function D3D11.createViewport(parent)
 	end
 
 	function viewport:update(world, camera, light, gridScale, wireframe)
+		if not self.id then return 0, 0 end
+		-- [CHANGE 001-03] Anti-aliasing: viewport MSAA supersampling via settings
+		local antiAliasingSamples = Settings.get("antiAliasing") == true and 4 or 1
 		local fps, frameTimeMilliseconds = NativeD3D11.renderViewport(
 			self.id, world, camera, light, gridScale,
-			Settings.get("meshRebuildChunksPerFrame"), wireframe == true)
+			Settings.get("meshRebuildChunksPerFrame"), wireframe == true, antiAliasingSamples)
 		local message = NativeD3D11.takeShaderMessage(self.id)
 		if message then
 			if message:find("failed", 1, true) then

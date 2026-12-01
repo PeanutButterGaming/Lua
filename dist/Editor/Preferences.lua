@@ -9,8 +9,8 @@ local sections = {
 	render = {
 		title = "Render settings",
 		keys = {"targetFrameRate", "cameraLookSensitivity", "meshRebuildChunksPerFrame", "showFrameStatistics",
-			"realtimeRenderMode", "bakedRenderMode"},
-		description = "FPS cap (targetFrameRate, 1-240), camera-look speed, viewport and frame-budget settings."
+			"antiAliasing", "realtimeRenderMode", "bakedRenderMode"},
+		description = "FPS cap (targetFrameRate, 1-240), camera-look speed, viewport frame-budget and anti-aliasing (antiAliasing) settings."
 	},
 	project = {
 		title = "Project settings",
@@ -74,6 +74,7 @@ function Preferences:refresh(view)
 		lines[#lines + 1] = ""
 		lines[#lines + 1] = "Render mode menus are available under File > Preferences."
 		lines[#lines + 1] = "BakedRender settings are stored for its future renderer; it is not implemented yet."
+		lines[#lines + 1] = "Anti-aliasing renders the viewport with 4 MSAA samples when antiAliasing is enabled."
 	elseif self.selected == "realtimePhysics" or self.selected == "bakedPhysics" then
 		lines[#lines + 1] = ""
 		lines[#lines + 1] = "Enter a setting above as key=value to edit it. These controls store workload limits; they do not quantize geometry, physical constants, phase, or ray paths."
