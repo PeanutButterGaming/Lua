@@ -188,13 +188,14 @@ LRESULT CALLBACK viewportWindowProc(HWND window, UINT message, WPARAM wParam, LP
 		ClipCursor(nullptr);
 		ReleaseCapture();
 		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-	} else if (message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT
-		&& GetCapture() == window) {
-		if ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
-			SetCursor(nullptr);
-			return TRUE;
-		}
-		SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+	} else if (message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT) {
+		// Always own the cursor over the viewport. If this is left to DefWindowProc the
+		// cursor is resolved through the parent chain, and a parent class without a
+		// cursor keeps whatever was set last (for example the startup "busy" cursor)
+		// until mouse-look happens to reset it. Hidden only while mouse-looking.
+		const bool mouseLooking = GetCapture() == window
+			&& (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+		SetCursor(mouseLooking ? nullptr : LoadCursorW(nullptr, IDC_ARROW));
 		return TRUE;
 	} else if (message == WM_CAPTURECHANGED && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {
 		ClipCursor(nullptr);
