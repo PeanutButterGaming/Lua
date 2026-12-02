@@ -38,6 +38,20 @@ local scriptDirectory = separator > 0
 package.cpath = scriptDirectory .. "modules\\?.dll;"
     .. scriptDirectory .. "modules\\?\\?.dll;"
     .. package.cpath
+-- Diagnostic log, flushed on every line so that a hang still leaves a trail.
+-- Look at startup.log next to main.lua after a freeze: the last line shows where it stopped.
+local diagLog = io.open(scriptDirectory .. "startup.log", "w")
+local diagStart = sys.clock()
+local lastDiag = -1000
+local function diag(message, force)
+    if not diagLog then return end
+    local now = sys.clock()
+    if not force and now - lastDiag < 200 then return end
+    lastDiag = now
+    diagLog:write(string.format("%9.1f ms  %s\n", now - diagStart, message))
+    diagLog:flush()
+end
+diag("main.lua started", true)
 local engineIniPath = scriptDirectory .. "Engine.ini"
 local projectSettingsPath = scriptDirectory .. "ProjectSettings.ini"
 local Settings = require("Engine.Settings")
@@ -70,6 +84,7 @@ local loadingWindow = ui.Window("Loading CORE Engine", 460, 110)
 local loadingLabel = ui.Label(loadingWindow, "Preparing startup...", 16, 20, 420, 40)
 
 local function updateLoadingStatus(message)
+    diag("status: " .. message)
     loadingLabel.text = message
     if loadingWindow.visible then ui.update() end
 end
@@ -83,6 +98,12 @@ end
 
 local running = true
 local windowClosing = false
+local viewportWindowRef
+local frameCounter = 0
+-- Stage markers for the first ~20 s: the last line in startup.log names the call that never returned.
+_G.diagStage = function(name)
+    if frameCounter < 1200 then diag("f" .. (frameCounter + 1) .. " " .. name, true) end
+end
 local globalVoxelGridScale = Settings.get("globalVoxelGridScale")
 _G.globalVoxelGridScale = globalVoxelGridScale
 _G.applicationMode = "edit"
@@ -180,17 +201,22 @@ function init()
     local renderer = Graphics.getRenderer()
     local function voxelizeAndMesh(path, voxelScale)
         local importedWorld = VoxelWorld.new()
+        diag("voxelize begin: " .. tostring(path) .. " scale=" .. tostring(voxelScale), true)
         local imported = ModelLoader.voxelize(importedWorld, path, voxelScale,
             function(stage, fraction)
                 updateLoadingStatus(string.format("%s: %d%%", stage,
                     math.floor(fraction * 100)))
             end)
+        diag(string.format("voxelize done: %d voxels, %d mesh nodes", imported.voxelCount or -1,
+            imported.meshNodeCount or -1), true)
         local rebuilt, pending = importedWorld:rebuildDirtyMeshes(8)
+        local initialPending = pending
         while pending > 0 do
             updateLoadingStatus(string.format("Meshing static voxels: %d chunks remaining", pending))
             rebuilt, pending = importedWorld:rebuildDirtyMeshes(8)
         end
         imported.meshedChunkCount = rebuilt
+        diag(string.format("meshing done (%d chunks were pending)", initialPending), true)
         return importedWorld, imported
     end
     if renderer.capabilities.mesh3D then
@@ -266,6 +292,8 @@ function init()
     local viewportWindow = createDockableWindow(
         require("WindowConfigs.WindowCamera")
     )
+    viewportWindowRef = viewportWindow
+    diag("viewport window created", true)
     local propertiesWindow = createDockableWindow(
         require("WindowConfigs.Properties")
     )
@@ -552,21 +580,62 @@ local function updateFrame()
     previousFrame = frameStart
 
     local logicStart = sys.clock()
+    _G.diagStage("updateLogic")
     updateLogic(interval / 1000)
     local logicTime = sys.clock() - logicStart
 
     local uiStart = sys.clock()
+    _G.diagStage("ui.update")
     ui.update()
 
     if not running then
         return
     end
 
+    _G.diagStage("WindowManager.update")
     WindowManager.update()
 
     local uiTime = sys.clock() - uiStart
-    Profiler.record(logicTime, uiTime, interval)
+    local viewportStats = nil
+    local content = viewportWindowRef and viewportWindowRef.content
+    local view = content and content.views and content.views[1]
+    if view and view.viewport then
+        local ok, stats = pcall(view.viewport.getStats, view.viewport)
+        if ok and type(stats) == "table" then viewportStats = stats end
+    end
+    Profiler.record(logicTime, uiTime, interval, viewportStats)
 
+    frameCounter = frameCounter + 1
+    if frameCounter <= 10 or interval > 100 then
+        diag(string.format("frame %d: interval=%.0f ms logic=%.0f ms ui=%.0f ms",
+            frameCounter, interval, logicTime, uiTime), true)
+    end
+    if frameCounter % 120 == 0 then
+        if view and view.viewport then
+            local stats = viewportStats
+            if stats then
+                diag(string.format(
+                    "stats frame=%d cpuTotal=%.1f submit=%.1f present=%.1f rebuild=%.1f gpu=%.2f(%s) "
+                    .. "chunks=%d/%d batches=%d indices=%d uploads=%d resident=%d (%.1f MB)",
+                    frameCounter, stats.cpuTotalMs or 0, stats.cpuSubmitMs or 0,
+                    stats.cpuPresentMs or 0, stats.cpuMeshRebuildMs or 0, stats.gpuMs or 0,
+                    tostring(stats.gpuTimingAvailable), stats.chunksDrawn or 0,
+                    stats.chunksIterated or 0, stats.batchesDrawn or 0, stats.indicesDrawn or 0,
+                    stats.bufferUploads or 0, stats.gpuBatchCount or 0,
+                    (stats.gpuBufferBytes or 0) / 1048576), true)
+                diag(string.format(
+                    "lighting frame=%d active=%s spp=%d lod=%d budget=%.2f "
+                    .. "voxels=%d cache=%.1f MB debug=%d",
+                    frameCounter, tostring(stats.lightingActive),
+                    stats.averageSamplesPerPixel or 0, stats.opticalLod or 0,
+                    stats.lightingBudgetScale or 1, stats.raySceneVoxels or 0,
+                    (stats.raySceneBytes or 0) / 1048576,
+                    stats.lightingDebugMode or 0), true)
+            end
+        end
+    end
+
+    _G.diagStage("frame pacing/sleep")
     local targetFrameMilliseconds = 1000 / Settings.get("targetFrameRate")
     nextFrameDeadline = nextFrameDeadline + targetFrameMilliseconds
     local remaining = nextFrameDeadline - sys.clock()
@@ -585,6 +654,7 @@ local function runApplication()
     updateLoadingStatus("Starting CORE Engine...")
     init()
 
+    diag("init() finished; showing main window", true)
     print("[CORE] Showing main window")
 
     window:show()
@@ -594,6 +664,7 @@ local function runApplication()
     previousFrame = sys.clock()
     nextFrameDeadline = previousFrame
 
+    diag("entering main loop", true)
     print("[CORE] Entering main loop")
 
     while running and window.visible do

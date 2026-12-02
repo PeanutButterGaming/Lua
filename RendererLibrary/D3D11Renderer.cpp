@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -93,6 +94,31 @@ struct alignas(16) ViewConstants {
 	XMFLOAT4 lightColor;
 	XMFLOAT4 viewportParams;
 };
+
+// Mirrors the LightingConstants cbuffer in RayTraceLighting.hlsl (register b1).
+struct alignas(16) LightingConstants {
+	XMFLOAT4X4 inverseViewProjection;
+	XMFLOAT4 cameraPosition;
+	XMFLOAT4 cameraForward;
+	XMFLOAT4 cameraRight;
+	XMFLOAT4 cameraUp;
+	XMFLOAT4 sceneLightPosition;
+	XMFLOAT4 sceneLightColor;
+	XMFLOAT4 sceneOrigin;
+	XMFLOAT4 sceneSize;
+	XMFLOAT4 dplrWeights;
+	XMFLOAT4 dplrParams;
+	XMFLOAT4 spacetimeParams;
+	XMFLOAT4 temporalParams;
+	XMFLOAT4 opticalParams;
+	XMFLOAT4 targetParams;
+	XMFLOAT4 spectralScale;
+	XMFLOAT4 lodParams;
+	XMFLOAT4 integrationParams;
+};
+
+constexpr int LightingTileSize = 16;
+constexpr int RaySceneMaxDimension = 192;
 
 // D3D11 guarantees support up to 16384 texels per dimension.
 constexpr int MaxViewportDimension = 16384;
@@ -316,6 +342,55 @@ struct D3D11Viewport::Impl {
 	ComPtr<ID3D11RasterizerState> wireframeRasterizer;
 	ComPtr<ID3D11GeometryShader> geometryShader;
 
+	// --- Hybrid ray-traced lighting ---------------------------------------
+	LightingSettings lighting;
+	bool lightingShadersReady{};
+	bool lightingHistoryValid{};
+	float lightingBudgetScale{1.0f};
+	std::uint64_t lightingFrameIndex{};
+	int lightingTargetWidth{};
+	int lightingTargetHeight{};
+
+	ComPtr<ID3D11Texture2D> gbufferAlbedoTexture;
+	ComPtr<ID3D11Texture2D> gbufferNormalDepthTexture;
+	ComPtr<ID3D11Texture2D> gbufferDepthTexture;
+	ComPtr<ID3D11RenderTargetView> gbufferAlbedoView;
+	ComPtr<ID3D11RenderTargetView> gbufferNormalDepthView;
+	ComPtr<ID3D11ShaderResourceView> gbufferAlbedoSrv;
+	ComPtr<ID3D11ShaderResourceView> gbufferNormalDepthSrv;
+	ComPtr<ID3D11DepthStencilView> gbufferDepthView;
+
+	ComPtr<ID3D11Texture2D> lightingTextures[2];
+	ComPtr<ID3D11ShaderResourceView> lightingSrvs[2];
+	ComPtr<ID3D11UnorderedAccessView> lightingUavs[2];
+	int lightingHistoryIndex{};
+
+	ComPtr<ID3D11Texture2D> importanceTexture;
+	ComPtr<ID3D11ShaderResourceView> importanceSrv;
+	ComPtr<ID3D11UnorderedAccessView> importanceUav;
+	int importanceWidth{};
+	int importanceHeight{};
+
+	ComPtr<ID3D11Texture3D> sceneTexture;
+	ComPtr<ID3D11ShaderResourceView> sceneSrv;
+	RayScene rayScene;
+	std::uint64_t sceneRevision{std::numeric_limits<std::uint64_t>::max()};
+	float sceneGridScale{};
+
+	ComPtr<ID3D11VertexShader> gbufferVertexShader;
+	ComPtr<ID3D11PixelShader> gbufferPixelShader;
+	ComPtr<ID3D11VertexShader> fullscreenVertexShader;
+	ComPtr<ID3D11PixelShader> compositePixelShader;
+	ComPtr<ID3D11ComputeShader> importanceComputeShader;
+	ComPtr<ID3D11ComputeShader> traceComputeShader;
+	ComPtr<ID3D11Buffer> lightingConstants;
+	ComPtr<ID3D11SamplerState> linearSampler;
+
+	std::array<float, 3> lastCameraPosition{};
+	float lastCameraYaw{};
+	float lastCameraPitch{};
+	float lastCameraFov{};
+
 	// Serializes rendering with swap-chain resizing. All calls originate on the
 	// Lua/UI thread, but WM_SIZE is delivered synchronously from MoveWindow, so
 	// the two paths can otherwise overlap.
@@ -528,6 +603,28 @@ bool D3D11Viewport::releaseTargets() {
 	impl_->msaaDepthView.Reset();
 	impl_->msaaColorTexture.Reset();
 	impl_->msaaDepthTexture.Reset();
+	// Hybrid lighting targets are size-dependent and must also be recreated.
+	impl_->gbufferAlbedoTexture.Reset();
+	impl_->gbufferNormalDepthTexture.Reset();
+	impl_->gbufferDepthTexture.Reset();
+	impl_->gbufferAlbedoView.Reset();
+	impl_->gbufferNormalDepthView.Reset();
+	impl_->gbufferAlbedoSrv.Reset();
+	impl_->gbufferNormalDepthSrv.Reset();
+	impl_->gbufferDepthView.Reset();
+	for (int index = 0; index < 2; ++index) {
+		impl_->lightingTextures[index].Reset();
+		impl_->lightingSrvs[index].Reset();
+		impl_->lightingUavs[index].Reset();
+	}
+	impl_->importanceTexture.Reset();
+	impl_->importanceSrv.Reset();
+	impl_->importanceUav.Reset();
+	impl_->importanceWidth = 0;
+	impl_->importanceHeight = 0;
+	impl_->lightingTargetWidth = 0;
+	impl_->lightingTargetHeight = 0;
+	impl_->lightingHistoryValid = false;
 	// Force the render path to recreate its multisample targets at the new size.
 	impl_->msaaSampleCount = 0;
 	debugLog("Released swap-chain render targets");
@@ -691,6 +788,363 @@ bool D3D11Viewport::handleResize(int width, int height, std::string& error) {
 	return true;
 }
 
+bool D3D11Viewport::compileLightingShaders(std::string& error) {
+	if (!impl_ || impl_->shaderPath.empty()) {
+		error = "VoxelRenderer.hlsl path is not configured";
+		return false;
+	}
+	const std::filesystem::path rendererShader(impl_->shaderPath);
+	const std::filesystem::path lightingShader =
+		rendererShader.parent_path() / L"RayTraceLighting.hlsl";
+	std::error_code existsError;
+	if (!std::filesystem::exists(lightingShader, existsError)) {
+		error = "RayTraceLighting.hlsl was not found next to VoxelRenderer.hlsl";
+		return false;
+	}
+
+	UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+#ifdef _DEBUG
+	flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+	flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
+#endif
+
+	const auto compileStage = [&](const char* entryPoint, const char* target,
+		ComPtr<ID3DBlob>& bytecode) -> bool {
+		ComPtr<ID3DBlob> diagnostics;
+		const HRESULT result = D3DCompileFromFile(lightingShader.c_str(), nullptr,
+			D3D_COMPILE_STANDARD_FILE_INCLUDE, entryPoint, target, flags, 0,
+			&bytecode, &diagnostics);
+		if (FAILED(result)) {
+			error = diagnostics
+				? static_cast<const char*>(diagnostics->GetBufferPointer())
+				: hresultMessage("Compile ray-tracing shader", result);
+			return false;
+		}
+		return true;
+	};
+
+	ComPtr<ID3DBlob> gbufferVsCode;
+	ComPtr<ID3DBlob> gbufferPsCode;
+	ComPtr<ID3DBlob> fullscreenVsCode;
+	ComPtr<ID3DBlob> compositePsCode;
+	ComPtr<ID3DBlob> importanceCsCode;
+	ComPtr<ID3DBlob> traceCsCode;
+	if (!compileStage("GBufferVS", "vs_5_0", gbufferVsCode)
+		|| !compileStage("GBufferPS", "ps_5_0", gbufferPsCode)
+		|| !compileStage("FullscreenVS", "vs_5_0", fullscreenVsCode)
+		|| !compileStage("CompositePS", "ps_5_0", compositePsCode)
+		|| !compileStage("BuildImportance", "cs_5_0", importanceCsCode)
+		|| !compileStage("TraceLighting", "cs_5_0", traceCsCode)) {
+		return false;
+	}
+
+	ComPtr<ID3D11VertexShader> gbufferVertexShader;
+	ComPtr<ID3D11PixelShader> gbufferPixelShader;
+	ComPtr<ID3D11VertexShader> fullscreenVertexShader;
+	ComPtr<ID3D11PixelShader> compositePixelShader;
+	ComPtr<ID3D11ComputeShader> importanceComputeShader;
+	ComPtr<ID3D11ComputeShader> traceComputeShader;
+	const auto createShader = [&](const ComPtr<ID3DBlob>& code,
+		ComPtr<ID3D11VertexShader>& shader) {
+		const HRESULT result = impl_->device->CreateVertexShader(code->GetBufferPointer(),
+			code->GetBufferSize(), nullptr, &shader);
+		if (FAILED(result)) error = hresultMessage("CreateVertexShader(lighting)", result);
+		return SUCCEEDED(result);
+	};
+	const auto createShaderPs = [&](const ComPtr<ID3DBlob>& code,
+		ComPtr<ID3D11PixelShader>& shader) {
+		const HRESULT result = impl_->device->CreatePixelShader(code->GetBufferPointer(),
+			code->GetBufferSize(), nullptr, &shader);
+		if (FAILED(result)) error = hresultMessage("CreatePixelShader(lighting)", result);
+		return SUCCEEDED(result);
+	};
+	const auto createShaderCs = [&](const ComPtr<ID3DBlob>& code,
+		ComPtr<ID3D11ComputeShader>& shader) {
+		const HRESULT result = impl_->device->CreateComputeShader(code->GetBufferPointer(),
+			code->GetBufferSize(), nullptr, &shader);
+		if (FAILED(result)) error = hresultMessage("CreateComputeShader(lighting)", result);
+		return SUCCEEDED(result);
+	};
+	if (!createShader(gbufferVsCode, gbufferVertexShader)
+		|| !createShaderPs(gbufferPsCode, gbufferPixelShader)
+		|| !createShader(fullscreenVsCode, fullscreenVertexShader)
+		|| !createShaderPs(compositePsCode, compositePixelShader)
+		|| !createShaderCs(importanceCsCode, importanceComputeShader)
+		|| !createShaderCs(traceCsCode, traceComputeShader)) {
+		return false;
+	}
+
+	if (!impl_->lightingConstants) {
+		D3D11_BUFFER_DESC bufferDesc{};
+		bufferDesc.ByteWidth = sizeof(LightingConstants);
+		bufferDesc.Usage = D3D11_USAGE_DEFAULT;
+		bufferDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		const HRESULT result = impl_->device->CreateBuffer(&bufferDesc, nullptr,
+			&impl_->lightingConstants);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateBuffer(lighting constants)", result);
+			return false;
+		}
+	}
+	if (!impl_->linearSampler) {
+		D3D11_SAMPLER_DESC samplerDesc{};
+		samplerDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+		samplerDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+		samplerDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+		samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+		samplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+		samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+		const HRESULT result = impl_->device->CreateSamplerState(&samplerDesc,
+			&impl_->linearSampler);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateSamplerState(lighting)", result);
+			return false;
+		}
+	}
+
+	impl_->gbufferVertexShader = std::move(gbufferVertexShader);
+	impl_->gbufferPixelShader = std::move(gbufferPixelShader);
+	impl_->fullscreenVertexShader = std::move(fullscreenVertexShader);
+	impl_->compositePixelShader = std::move(compositePixelShader);
+	impl_->importanceComputeShader = std::move(importanceComputeShader);
+	impl_->traceComputeShader = std::move(traceComputeShader);
+	impl_->lightingShadersReady = true;
+	return true;
+}
+
+bool D3D11Viewport::ensureLightingTargets(int width, int height, std::string& error) {
+	if (!impl_ || !impl_->lightingShadersReady) {
+		error = "Ray-traced lighting shaders are not available";
+		return false;
+	}
+	if (width <= 0 || height <= 0) {
+		error = "Invalid ray-traced lighting target size";
+		return false;
+	}
+	if (impl_->lightingTargetWidth == width && impl_->lightingTargetHeight == height
+		&& impl_->gbufferAlbedoView && impl_->gbufferNormalDepthView
+		&& impl_->gbufferDepthView && impl_->lightingUavs[0] && impl_->lightingUavs[1]
+		&& impl_->importanceUav) {
+		return true;
+	}
+
+	impl_->gbufferAlbedoTexture.Reset();
+	impl_->gbufferNormalDepthTexture.Reset();
+	impl_->gbufferDepthTexture.Reset();
+	impl_->gbufferAlbedoView.Reset();
+	impl_->gbufferNormalDepthView.Reset();
+	impl_->gbufferAlbedoSrv.Reset();
+	impl_->gbufferNormalDepthSrv.Reset();
+	impl_->gbufferDepthView.Reset();
+	for (int index = 0; index < 2; ++index) {
+		impl_->lightingTextures[index].Reset();
+		impl_->lightingSrvs[index].Reset();
+		impl_->lightingUavs[index].Reset();
+	}
+	impl_->importanceTexture.Reset();
+	impl_->importanceSrv.Reset();
+	impl_->importanceUav.Reset();
+	impl_->lightingHistoryValid = false;
+
+	const auto createColorTarget = [&](DXGI_FORMAT format, ComPtr<ID3D11Texture2D>& texture,
+		ComPtr<ID3D11RenderTargetView>& view, ComPtr<ID3D11ShaderResourceView>& srv) {
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = static_cast<UINT>(width);
+		desc.Height = static_cast<UINT>(height);
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = format;
+		desc.SampleDesc.Count = 1;
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+		HRESULT result = impl_->device->CreateTexture2D(&desc, nullptr, &texture);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateTexture2D(G-buffer)", result);
+			return false;
+		}
+		result = impl_->device->CreateRenderTargetView(texture.Get(), nullptr, &view);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateRenderTargetView(G-buffer)", result);
+			return false;
+		}
+		result = impl_->device->CreateShaderResourceView(texture.Get(), nullptr, &srv);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateShaderResourceView(G-buffer)", result);
+			return false;
+		}
+		return true;
+	};
+	if (!createColorTarget(DXGI_FORMAT_R8G8B8A8_UNORM, impl_->gbufferAlbedoTexture,
+			impl_->gbufferAlbedoView, impl_->gbufferAlbedoSrv)
+		|| !createColorTarget(DXGI_FORMAT_R32G32B32A32_FLOAT,
+			impl_->gbufferNormalDepthTexture, impl_->gbufferNormalDepthView,
+			impl_->gbufferNormalDepthSrv)) {
+		return false;
+	}
+
+	D3D11_TEXTURE2D_DESC depthDesc{};
+	depthDesc.Width = static_cast<UINT>(width);
+	depthDesc.Height = static_cast<UINT>(height);
+	depthDesc.MipLevels = 1;
+	depthDesc.ArraySize = 1;
+	depthDesc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+	depthDesc.SampleDesc.Count = 1;
+	depthDesc.Usage = D3D11_USAGE_DEFAULT;
+	depthDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+	HRESULT result = impl_->device->CreateTexture2D(&depthDesc, nullptr,
+		&impl_->gbufferDepthTexture);
+	if (FAILED(result)) {
+		error = hresultMessage("CreateTexture2D(G-buffer depth)", result);
+		return false;
+	}
+	result = impl_->device->CreateDepthStencilView(impl_->gbufferDepthTexture.Get(),
+		nullptr, &impl_->gbufferDepthView);
+	if (FAILED(result)) {
+		error = hresultMessage("CreateDepthStencilView(G-buffer)", result);
+		return false;
+	}
+
+	for (int index = 0; index < 2; ++index) {
+		D3D11_TEXTURE2D_DESC desc{};
+		desc.Width = static_cast<UINT>(width);
+		desc.Height = static_cast<UINT>(height);
+		desc.MipLevels = 1;
+		desc.ArraySize = 1;
+		desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+		desc.SampleDesc.Count = 1;
+		desc.Usage = D3D11_USAGE_DEFAULT;
+		desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+		result = impl_->device->CreateTexture2D(&desc, nullptr,
+			&impl_->lightingTextures[index]);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateTexture2D(lighting)", result);
+			return false;
+		}
+		result = impl_->device->CreateShaderResourceView(impl_->lightingTextures[index].Get(),
+			nullptr, &impl_->lightingSrvs[index]);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateShaderResourceView(lighting)", result);
+			return false;
+		}
+		result = impl_->device->CreateUnorderedAccessView(impl_->lightingTextures[index].Get(),
+			nullptr, &impl_->lightingUavs[index]);
+		if (FAILED(result)) {
+			error = hresultMessage("CreateUnorderedAccessView(lighting)", result);
+			return false;
+		}
+	}
+
+	impl_->importanceWidth = (width + LightingTileSize - 1) / LightingTileSize;
+	impl_->importanceHeight = (height + LightingTileSize - 1) / LightingTileSize;
+	D3D11_TEXTURE2D_DESC importanceDesc{};
+	importanceDesc.Width = static_cast<UINT>(impl_->importanceWidth);
+	importanceDesc.Height = static_cast<UINT>(impl_->importanceHeight);
+	importanceDesc.MipLevels = 1;
+	importanceDesc.ArraySize = 1;
+	importanceDesc.Format = DXGI_FORMAT_R32_UINT;
+	importanceDesc.SampleDesc.Count = 1;
+	importanceDesc.Usage = D3D11_USAGE_DEFAULT;
+	importanceDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+	result = impl_->device->CreateTexture2D(&importanceDesc, nullptr,
+		&impl_->importanceTexture);
+	if (FAILED(result)) {
+		error = hresultMessage("CreateTexture2D(importance)", result);
+		return false;
+	}
+	result = impl_->device->CreateShaderResourceView(impl_->importanceTexture.Get(),
+		nullptr, &impl_->importanceSrv);
+	if (FAILED(result)) {
+		error = hresultMessage("CreateShaderResourceView(importance)", result);
+		return false;
+	}
+	result = impl_->device->CreateUnorderedAccessView(impl_->importanceTexture.Get(),
+		nullptr, &impl_->importanceUav);
+	if (FAILED(result)) {
+		error = hresultMessage("CreateUnorderedAccessView(importance)", result);
+		return false;
+	}
+
+	impl_->lightingHistoryIndex = 0;
+	impl_->lightingTargetWidth = width;
+	impl_->lightingTargetHeight = height;
+	return true;
+}
+
+bool D3D11Viewport::ensureRayScene(const VoxelWorld& world, float gridScale,
+	std::string& error) {
+	if (!impl_ || !impl_->device) {
+		error = "The D3D11 viewport is not initialized";
+		return false;
+	}
+	if (impl_->sceneSrv && impl_->sceneRevision == world.revision()
+		&& impl_->sceneGridScale == gridScale) {
+		return true;
+	}
+	if (!std::isfinite(gridScale) || gridScale <= 0.0f) {
+		error = "Invalid voxel grid scale for ray-traced lighting";
+		return false;
+	}
+
+	RayScene scene = buildRayScene(world, gridScale, RaySceneMaxDimension);
+	D3D11_TEXTURE3D_DESC desc{};
+	desc.Width = static_cast<UINT>(std::max(scene.sizeX, 1));
+	desc.Height = static_cast<UINT>(std::max(scene.sizeY, 1));
+	desc.Depth = static_cast<UINT>(std::max(scene.sizeZ, 1));
+	desc.MipLevels = 1;
+	desc.Format = DXGI_FORMAT_R8_UINT;
+	desc.Usage = D3D11_USAGE_IMMUTABLE;
+	desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+	const std::uint8_t emptyVoxel = 0;
+	D3D11_SUBRESOURCE_DATA data{};
+	if (scene.materials.empty()) {
+		data.pSysMem = &emptyVoxel;
+		data.SysMemPitch = 1;
+		data.SysMemSlicePitch = 1;
+	} else {
+		data.pSysMem = scene.materials.data();
+		data.SysMemPitch = static_cast<UINT>(scene.sizeX);
+		data.SysMemSlicePitch = static_cast<UINT>(scene.sizeX * scene.sizeY);
+	}
+
+	ComPtr<ID3D11Texture3D> texture;
+	HRESULT result = impl_->device->CreateTexture3D(&desc, &data, &texture);
+	if (FAILED(result)) {
+		error = hresultMessage("CreateTexture3D(ray scene)", result);
+		return false;
+	}
+	ComPtr<ID3D11ShaderResourceView> srv;
+	result = impl_->device->CreateShaderResourceView(texture.Get(), nullptr, &srv);
+	if (FAILED(result)) {
+		error = hresultMessage("CreateShaderResourceView(ray scene)", result);
+		return false;
+	}
+
+	impl_->sceneTexture = std::move(texture);
+	impl_->sceneSrv = std::move(srv);
+	impl_->rayScene = std::move(scene);
+	impl_->sceneRevision = world.revision();
+	impl_->sceneGridScale = gridScale;
+	impl_->lightingHistoryValid = false;
+	return true;
+}
+
+void D3D11Viewport::setLightingSettings(const LightingSettings& settings) {
+	if (!impl_) return;
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	impl_->lighting = sanitizeLightingSettings(settings);
+	// A configuration change invalidates accumulated samples.
+	impl_->lightingHistoryValid = false;
+	if (impl_->lighting.allocationMode == 1) impl_->lightingBudgetScale = 1.0f;
+}
+
+LightingSettings D3D11Viewport::lightingSettings() const {
+	if (!impl_) return {};
+	std::lock_guard<std::mutex> lock(impl_->mutex);
+	return impl_->lighting;
+}
+
 bool D3D11Viewport::compileShaders(std::string& error) {
 	if (!impl_ || impl_->shaderPath.empty()) {
 		error = "VoxelRenderer.hlsl path is not configured";
@@ -809,6 +1263,17 @@ bool D3D11Viewport::compileShaders(std::string& error) {
 	impl_->pixelShader = std::move(pixelShader);
 	impl_->geometryShader = std::move(geometryShader);
 	impl_->inputLayout = std::move(inputLayout);
+
+	// The ray-traced lighting pipeline is optional. A missing or uncompilable
+	// RayTraceLighting.hlsl must not take down the raster reference backend.
+	std::string lightingError;
+	if (compileLightingShaders(lightingError)) {
+		debugLog("Ray-traced lighting shaders compiled");
+	} else {
+		impl_->lightingShadersReady = false;
+		impl_->shaderMessage = "Ray-traced lighting unavailable: " + lightingError;
+		debugLog(impl_->shaderMessage);
+	}
 	return true;
 }
 
@@ -933,6 +1398,14 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	frameStats.batchesDrawn = 0;
 	frameStats.indicesDrawn = 0;
 	frameStats.bufferUploads = 0;
+	frameStats.lightingActive = false;
+	frameStats.raySceneReady = false;
+	frameStats.raySceneBytes = 0;
+	frameStats.raySceneVoxels = 0;
+	frameStats.opticalLod = 0;
+	frameStats.averageSamplesPerPixel = 0;
+	frameStats.lightingBudgetScale = impl_->lightingBudgetScale;
+	frameStats.lightingDebugMode = impl_->lighting.debugMode;
 	const auto millisecondsSince = [](std::chrono::steady_clock::time_point since) {
 		return std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - since).count();
@@ -994,10 +1467,42 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	frameStats.meshRebuilds = world.rebuildDirtyMeshes(meshRebuildBudget);
 	frameStats.cpuMeshRebuildMs = millisecondsSince(rebuildStart);
 	const int requestedSamples = antiAliasingSamples > 1 ? antiAliasingSamples : 1;
+	// --- Hybrid ray-traced lighting decision -----------------------------
+	const bool lightingRequested = impl_->lighting.enabled && impl_->lightingShadersReady;
+	bool lightingActive = lightingRequested;
+	if (lightingActive) {
+		std::string lightingError;
+		if (!ensureLightingTargets(impl_->width, impl_->height, lightingError)
+			|| !ensureRayScene(world, globalVoxelGridScale, lightingError)) {
+			debugLog("Ray-traced lighting disabled: " + lightingError);
+			impl_->shaderMessage = "Ray-traced lighting disabled: " + lightingError;
+			lightingActive = false;
+		}
+	}
+	if (!lightingActive) impl_->lightingHistoryValid = false;
+	if (lightingActive) {
+		// Dynamic Physical Lighting Resolution: ray budgets follow measured GPU
+		// time, falling back to CPU frame time until the first timestamp arrives.
+		const bool automatic = impl_->lighting.allocationMode == 0
+			|| (impl_->lighting.allocationMode == 2 && impl_->lighting.dynamicResolution);
+		if (automatic && impl_->frameCounter % 12 == 0) {
+			const double measured = frameStats.gpuMsSmoothed > 0.0
+				? frameStats.gpuMsSmoothed : frameStats.cpuTotalMs;
+			const double target = 1000.0
+				/ static_cast<double>(std::max(1.0f, impl_->lighting.targetFrameRate)) * 0.75;
+			if (measured > 0.0) {
+				impl_->lightingBudgetScale = adjustBudgetScale(impl_->lightingBudgetScale,
+					measured, target);
+			}
+		} else if (!automatic) {
+			impl_->lightingBudgetScale = 1.0f;
+		}
+	}
 	ID3D11RenderTargetView* renderTargetView = impl_->renderTarget.Get();
 	ID3D11DepthStencilView* depthTargetView = impl_->depthView.Get();
 	// msaaSampleCount == 0 means the swap-chain targets were just recreated.
-	if (impl_->msaaSampleCount == 0 || impl_->msaaRequested != requestedSamples) {
+	if (!lightingActive && (impl_->msaaSampleCount == 0
+		|| impl_->msaaRequested != requestedSamples)) {
 		impl_->msaaRequested = requestedSamples;
 		const int effectiveSamples = supportedSampleCount(impl_->device.Get(), requestedSamples);
 		if (impl_->msaaSampleCount == 0 || effectiveSamples != impl_->msaaSampleCount) {
@@ -1081,13 +1586,22 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		}
 	}
 	// Select the targets on EVERY frame, not only on the frame they were created.
-	const bool useMsaa = impl_->msaaSampleCount > 1 && impl_->msaaRenderTarget
-		&& impl_->msaaDepthView && impl_->msaaColorTexture;
-	if (useMsaa) {
+	ID3D11RenderTargetView* gbufferTargets[2]{};
+	UINT targetCount = 1;
+	const bool useMsaa = !lightingActive && impl_->msaaSampleCount > 1
+		&& impl_->msaaRenderTarget && impl_->msaaDepthView && impl_->msaaColorTexture;
+	if (lightingActive) {
+		gbufferTargets[0] = impl_->gbufferAlbedoView.Get();
+		gbufferTargets[1] = impl_->gbufferNormalDepthView.Get();
+		targetCount = 2;
+		renderTargetView = nullptr;
+		depthTargetView = impl_->gbufferDepthView.Get();
+	} else if (useMsaa) {
 		renderTargetView = impl_->msaaRenderTarget.Get();
 		depthTargetView = impl_->msaaDepthView.Get();
 	}
-	if (renderTargetView == nullptr || depthTargetView == nullptr) return true;
+	if (depthTargetView == nullptr) return true;
+	if (!lightingActive && renderTargetView == nullptr) return true;
 	frameStats.msaaSamples = useMsaa ? impl_->msaaSampleCount : 1;
 	// Open a GPU timing region. If every slot is still in flight (GPU more than
 	// GpuTimerSlotCount frames behind) this frame is simply not timed.
@@ -1110,22 +1624,43 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	};
 	const auto submitStart = std::chrono::steady_clock::now();
 	const float clearColor[] = {0.07f, 0.08f, 0.1f, 1.0f};
-	impl_->context->ClearRenderTargetView(renderTargetView, clearColor);
-	impl_->context->ClearDepthStencilView(depthTargetView,
-		D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
-	impl_->context->OMSetRenderTargets(1, &renderTargetView, depthTargetView);
+	if (lightingActive) {
+		const float clearNormalDepth[] = {0.0f, 0.0f, 0.0f, 0.0f};
+		impl_->context->ClearRenderTargetView(gbufferTargets[0], clearColor);
+		impl_->context->ClearRenderTargetView(gbufferTargets[1], clearNormalDepth);
+		impl_->context->ClearDepthStencilView(depthTargetView,
+			D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+		impl_->context->OMSetRenderTargets(2, gbufferTargets, depthTargetView);
+	} else {
+		impl_->context->ClearRenderTargetView(renderTargetView, clearColor);
+		impl_->context->ClearDepthStencilView(depthTargetView,
+			D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+		impl_->context->OMSetRenderTargets(1, &renderTargetView, depthTargetView);
+	}
 	impl_->context->OMSetDepthStencilState(impl_->depthStencil.Get(), 0);
 	impl_->context->RSSetState(wireframe ? impl_->wireframeRasterizer.Get()
 		: impl_->rasterizer.Get());
 	impl_->context->IASetInputLayout(impl_->inputLayout.Get());
 	impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-	impl_->context->VSSetShader(impl_->vertexShader.Get(), nullptr, 0);
-	impl_->context->PSSetShader(impl_->pixelShader.Get(), nullptr, 0);
+	if (lightingActive) {
+		impl_->context->VSSetShader(impl_->gbufferVertexShader.Get(), nullptr, 0);
+		impl_->context->PSSetShader(impl_->gbufferPixelShader.Get(), nullptr, 0);
+	} else {
+		impl_->context->VSSetShader(impl_->vertexShader.Get(), nullptr, 0);
+		impl_->context->PSSetShader(impl_->pixelShader.Get(), nullptr, 0);
+	}
 	impl_->context->GSSetShader(wireframe ? impl_->geometryShader.Get() : nullptr,
 		nullptr, 0);
 	impl_->context->VSSetConstantBuffers(0, 1, impl_->constants.GetAddressOf());
 	impl_->context->GSSetConstantBuffers(0, 1, impl_->constants.GetAddressOf());
 	impl_->context->PSSetConstantBuffers(0, 1, impl_->constants.GetAddressOf());
+	if (lightingActive) {
+		// GBufferPS needs cameraPosition from the b1 lighting constants.
+		impl_->context->VSSetConstantBuffers(1, 1,
+			impl_->lightingConstants.GetAddressOf());
+		impl_->context->PSSetConstantBuffers(1, 1,
+			impl_->lightingConstants.GetAddressOf());
+	}
 
 	const float yaw = camera.yaw;
 	const float pitch = camera.pitch;
@@ -1140,6 +1675,123 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		/ static_cast<float>(std::max(impl_->height, 1));
 	const XMMATRIX projection = XMMatrixPerspectiveFovLH(fov, aspect, 0.05f, 4096.0f);
 	const XMMATRIX viewProjection = view * projection;
+
+	bool lightingHistoryReset = !impl_->lightingHistoryValid;
+	int lightingRayCount = 0;
+	if (lightingActive) {
+		LightingConstants lightingConstants{};
+		const XMMATRIX inverseViewProjection = XMMatrixInverse(nullptr, viewProjection);
+		XMStoreFloat4x4(&lightingConstants.inverseViewProjection,
+			XMMatrixTranspose(inverseViewProjection));
+		const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+		const XMVECTOR right = XMVector3Normalize(XMVector3Cross(worldUp, forward));
+		const XMVECTOR cameraUp = XMVector3Normalize(XMVector3Cross(forward, right));
+		XMFLOAT3 eyePosition{};
+		XMFLOAT3 forwardVector{};
+		XMFLOAT3 rightVector{};
+		XMFLOAT3 upVector{};
+		XMStoreFloat3(&eyePosition, eye);
+		XMStoreFloat3(&forwardVector, forward);
+		XMStoreFloat3(&rightVector, right);
+		XMStoreFloat3(&upVector, cameraUp);
+		lightingConstants.cameraPosition = {eyePosition.x, eyePosition.y,
+			eyePosition.z, 1.0f};
+		lightingConstants.cameraForward = {forwardVector.x, forwardVector.y,
+			forwardVector.z, std::tan(fov * 0.5f)};
+		lightingConstants.cameraRight = {rightVector.x, rightVector.y,
+			rightVector.z, aspect};
+		lightingConstants.cameraUp = {upVector.x, upVector.y, upVector.z, 1.0f};
+
+		lightingConstants.sceneLightPosition = {light.position[0], light.position[1],
+			light.position[2], light.radiantIntensity};
+		lightingConstants.sceneLightColor = {light.color[0], light.color[1],
+			light.color[2], 1.0f};
+
+		const RayScene& scene = impl_->rayScene;
+		const float texelScale = globalVoxelGridScale
+			* static_cast<float>(std::max(scene.stride, 1));
+		lightingConstants.sceneOrigin = {static_cast<float>(scene.originX)
+			* globalVoxelGridScale, static_cast<float>(scene.originY)
+			* globalVoxelGridScale, static_cast<float>(scene.originZ)
+			* globalVoxelGridScale, globalVoxelGridScale};
+		lightingConstants.sceneSize = {static_cast<float>(scene.sizeX),
+			static_cast<float>(scene.sizeY), static_cast<float>(scene.sizeZ),
+			static_cast<float>(std::max(scene.stride, 1))};
+
+		lightingConstants.dplrWeights = {impl_->lighting.cameraDistanceInfluence,
+			impl_->lighting.importanceInfluence, impl_->lighting.curvatureInfluence,
+			0.25f};
+		const int minimumSamples = impl_->lighting.minimumSamplesPerPixel;
+		const int maximumSamples = std::max(minimumSamples,
+			static_cast<int>(std::lround(static_cast<double>(
+				impl_->lighting.maximumSamplesPerPixel) * impl_->lightingBudgetScale)));
+		const int secondaryRays = std::clamp(static_cast<int>(std::lround(
+			static_cast<double>(impl_->lighting.secondaryRayBudget)
+			* impl_->lightingBudgetScale)), 0, 16);
+		lightingRayCount = (minimumSamples + maximumSamples + 1) / 2;
+		lightingConstants.dplrParams = {impl_->lighting.adaptiveSamplingStrength,
+			static_cast<float>(impl_->lighting.spectralSamples),
+			static_cast<float>(secondaryRays),
+			static_cast<float>(impl_->lightingFrameIndex % 65536u)};
+
+		const float schwarzschildRadius = impl_->lighting.spacetimeMassSolarMasses
+			* 2953.25f;   // 2GM/c^2 for one solar mass, in metres
+		lightingConstants.spacetimeParams = {impl_->lighting.spacetimePosition[0],
+			impl_->lighting.spacetimePosition[1], impl_->lighting.spacetimePosition[2],
+			schwarzschildRadius};
+
+		const float* previousPosition = impl_->lastCameraPosition.data();
+		const bool cameraMoved = std::abs(camera.position[0] - previousPosition[0]) > 1.0e-5f
+			|| std::abs(camera.position[1] - previousPosition[1]) > 1.0e-5f
+			|| std::abs(camera.position[2] - previousPosition[2]) > 1.0e-5f
+			|| std::abs(camera.yaw - impl_->lastCameraYaw) > 1.0e-5f
+			|| std::abs(camera.pitch - impl_->lastCameraPitch) > 1.0e-5f
+			|| std::abs(camera.fieldOfView - impl_->lastCameraFov) > 1.0e-4f;
+		if (cameraMoved) lightingHistoryReset = true;
+		impl_->lastCameraPosition = {camera.position[0], camera.position[1],
+			camera.position[2]};
+		impl_->lastCameraYaw = camera.yaw;
+		impl_->lastCameraPitch = camera.pitch;
+		impl_->lastCameraFov = camera.fieldOfView;
+		impl_->lightingHistoryValid = true;
+
+		lightingConstants.temporalParams = {impl_->lighting.temporalAccumulation,
+			impl_->lighting.exposure, lightingHistoryReset ? 1.0f : 0.0f,
+			static_cast<float>(impl_->lighting.debugMode)};
+		lightingConstants.opticalParams = {impl_->lighting.thinFilmThicknessNm,
+			impl_->lighting.thinFilmIndex, 0.0f, 0.0f};
+
+		const float extentX = static_cast<float>(scene.sizeX) * texelScale;
+		const float extentY = static_cast<float>(scene.sizeY) * texelScale;
+		const float extentZ = static_cast<float>(scene.sizeZ) * texelScale;
+		const float diagonal = std::sqrt(extentX * extentX + extentY * extentY
+			+ extentZ * extentZ);
+		const float maximumDistance = scene.materials.empty() ? 64.0f
+			: std::clamp(diagonal * 1.5f, 16.0f, 4096.0f);
+		lightingConstants.opticalParams.w = maximumDistance;
+		lightingConstants.targetParams = {static_cast<float>(impl_->width),
+			static_cast<float>(impl_->height), static_cast<float>(LightingTileSize),
+			static_cast<float>(std::clamp(scene.stride > 1 ? 512 : 256, 16, 1024))};
+
+		const auto spectralScale = Spectral::uniformSpectrumScale();
+		lightingConstants.spectralScale = {static_cast<float>(spectralScale[0]),
+			static_cast<float>(spectralScale[1]), static_cast<float>(spectralScale[2]),
+			0.0f};
+		const float referenceDistance = std::max(1.0f,
+			impl_->lighting.baseSpacing * 8.0f);
+		lightingConstants.lodParams = {referenceDistance,
+			static_cast<float>(minimumSamples), static_cast<float>(maximumSamples),
+			impl_->lighting.lodBias};
+		// Geodesic integration: step in world units, error tolerance, volumetric
+		// step and a bounded step count so a near-horizon ray cannot stall the GPU.
+		lightingConstants.integrationParams = {impl_->lighting.geodesicStepSize,
+			impl_->lighting.numericalErrorTolerance, impl_->lighting.volumetricStepSize,
+			96.0f};
+
+		impl_->context->UpdateSubresource(impl_->lightingConstants.Get(), 0, nullptr,
+			&lightingConstants, 0, 0);
+		++impl_->lightingFrameIndex;
+	}
 
 	for (const auto& chunkKey : world.mortonOrderedChunkKeys()) {
 		const auto chunkEntry = world.chunks().find(chunkKey);
@@ -1210,9 +1862,20 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 			}
 
 			const auto color = materialColor(batch.material);
-			constants.materialColor = wireframe
-				? XMFLOAT4{1.0f, 0.62f, 0.12f, 1.0f}
-				: XMFLOAT4{color[0], color[1], color[2], color[3]};
+			const MaterialProperties material = materialPropertiesForId(batch.material);
+			if (lightingActive) {
+				constants.materialColor = wireframe
+					? XMFLOAT4{1.0f, 0.62f, 0.12f, 1.0f}
+					: XMFLOAT4{material.albedo[0], material.albedo[1],
+						material.albedo[2], 1.0f};
+				constants.viewportParams = {static_cast<float>(impl_->width),
+					static_cast<float>(impl_->height), material.roughness,
+					static_cast<float>(batch.material)};
+			} else {
+				constants.materialColor = wireframe
+					? XMFLOAT4{1.0f, 0.62f, 0.12f, 1.0f}
+					: XMFLOAT4{color[0], color[1], color[2], color[3]};
+			}
 			impl_->context->UpdateSubresource(impl_->constants.Get(), 0, nullptr,
 				&constants, 0, 0);
 			const UINT stride = sizeof(Vertex);
@@ -1248,6 +1911,71 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		}
 	}
 
+	if (lightingActive) {
+		const int writeIndex = 1 - impl_->lightingHistoryIndex;
+		const int readIndex = impl_->lightingHistoryIndex;
+		ID3D11Buffer* lightingBuffer = impl_->lightingConstants.Get();
+		ID3D11UnorderedAccessView* nullUav = nullptr;
+
+		// 1) Per-tile DPLR importance. Reads the rasterised G-buffer.
+		ID3D11ShaderResourceView* gbufferViews[2] = {
+			impl_->gbufferAlbedoSrv.Get(), impl_->gbufferNormalDepthSrv.Get()};
+		ID3D11UnorderedAccessView* importanceTarget = impl_->importanceUav.Get();
+		impl_->context->OMSetRenderTargets(0, nullptr, nullptr);
+		impl_->context->CSSetShader(impl_->importanceComputeShader.Get(), nullptr, 0);
+		impl_->context->CSSetConstantBuffers(1, 1, &lightingBuffer);
+		impl_->context->CSSetShaderResources(1, 2, gbufferViews);
+		impl_->context->CSSetUnorderedAccessViews(1, 1, &importanceTarget, nullptr);
+		impl_->context->Dispatch(static_cast<UINT>((impl_->importanceWidth + 7) / 8),
+			static_cast<UINT>((impl_->importanceHeight + 7) / 8), 1);
+		impl_->context->CSSetUnorderedAccessViews(1, 1, &nullUav, nullptr);
+
+		// 2) Voxel ray traversal: direct light, shadows, indirect bounces and
+		// spectral specular. Writes the current ping-pong target.
+		ID3D11ShaderResourceView* sceneViews[3] = {impl_->sceneSrv.Get(),
+			impl_->gbufferAlbedoSrv.Get(), impl_->gbufferNormalDepthSrv.Get()};
+		ID3D11ShaderResourceView* historyView = impl_->lightingSrvs[readIndex].Get();
+		ID3D11ShaderResourceView* importanceView = impl_->importanceSrv.Get();
+		ID3D11UnorderedAccessView* lightingTarget = impl_->lightingUavs[writeIndex].Get();
+		impl_->context->CSSetShader(impl_->traceComputeShader.Get(), nullptr, 0);
+		impl_->context->CSSetConstantBuffers(1, 1, &lightingBuffer);
+		impl_->context->CSSetShaderResources(0, 3, sceneViews);
+		impl_->context->CSSetShaderResources(3, 1, &historyView);
+		impl_->context->CSSetShaderResources(4, 1, &importanceView);
+		impl_->context->CSSetUnorderedAccessViews(0, 1, &lightingTarget, nullptr);
+		impl_->context->Dispatch(static_cast<UINT>((impl_->width + 7) / 8),
+			static_cast<UINT>((impl_->height + 7) / 8), 1);
+		impl_->context->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+		ID3D11ShaderResourceView* nullViews[5] = {};
+		impl_->context->CSSetShaderResources(0, 5, nullViews);
+		impl_->context->CSSetShader(nullptr, nullptr, 0);
+
+		// 3) Tonemap the HDR result into the swap-chain back buffer.
+		ID3D11RenderTargetView* backTarget = impl_->renderTarget.Get();
+		impl_->context->OMSetRenderTargets(1, &backTarget, nullptr);
+		impl_->context->IASetInputLayout(nullptr);
+		impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+		impl_->context->GSSetShader(nullptr, nullptr, 0);
+		impl_->context->VSSetShader(impl_->fullscreenVertexShader.Get(), nullptr, 0);
+		impl_->context->PSSetShader(impl_->compositePixelShader.Get(), nullptr, 0);
+		ID3D11ShaderResourceView* lightingView = impl_->lightingSrvs[writeIndex].Get();
+		ID3D11SamplerState* sampler = impl_->linearSampler.Get();
+		impl_->context->PSSetShaderResources(5, 1, &lightingView);
+		impl_->context->PSSetSamplers(0, 1, &sampler);
+		impl_->context->Draw(3, 0);
+
+		impl_->lightingHistoryIndex = writeIndex;
+		frameStats.lightingActive = true;
+		frameStats.raySceneReady = impl_->sceneSrv != nullptr;
+		frameStats.raySceneBytes = raySceneBytes(impl_->rayScene);
+		frameStats.raySceneVoxels = impl_->rayScene.materials.size();
+		frameStats.averageSamplesPerPixel = lightingRayCount;
+		frameStats.opticalLod = std::clamp(static_cast<int>(std::lround(
+			2.0 + static_cast<double>(impl_->lighting.lodBias))), 0, 4);
+		frameStats.lightingBudgetScale = impl_->lightingBudgetScale;
+		frameStats.lightingDebugMode = impl_->lighting.debugMode;
+	}
+
 	if (useMsaa) {
 		// [CHANGE 001-03] Anti-aliasing: resolve the multisample target into the back buffer
 		impl_->context->ResolveSubresource(impl_->backBuffer.Get(), 0, impl_->msaaColorTexture.Get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -1256,9 +1984,14 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	closeGpuTimer();
 	frameStats.cpuSubmitMs = millisecondsSince(submitStart);
 	const auto presentStart = std::chrono::steady_clock::now();
-	const HRESULT presentResult = impl_->swapChain->Present(1, 0);
+	// Never block the UI thread inside Present. A blocking vsync present can stall for
+	// seconds when the window is not being actively composited (for example after the
+	// app loses focus), and a stalled UI thread makes Windows treat the app as hung.
+	// DXGI_ERROR_WAS_STILL_DRAWING just means "the present queue is full": skip this
+	// frame and try again on the next one.
+	const HRESULT presentResult = impl_->swapChain->Present(1, DXGI_PRESENT_DO_NOT_WAIT);
 	frameStats.cpuPresentMs = millisecondsSince(presentStart);
-	if (FAILED(presentResult)) {
+	if (FAILED(presentResult) && presentResult != DXGI_ERROR_WAS_STILL_DRAWING) {
 		error = hresultMessage("IDXGISwapChain::Present", presentResult);
 		return false;
 	}
@@ -1297,6 +2030,34 @@ void D3D11Viewport::destroy() noexcept {
 	impl_->constants.Reset();
 	impl_->rasterizer.Reset();
 	impl_->depthStencil.Reset();
+	// Hybrid ray-traced lighting resources.
+	impl_->gbufferAlbedoTexture.Reset();
+	impl_->gbufferNormalDepthTexture.Reset();
+	impl_->gbufferDepthTexture.Reset();
+	impl_->gbufferAlbedoView.Reset();
+	impl_->gbufferNormalDepthView.Reset();
+	impl_->gbufferAlbedoSrv.Reset();
+	impl_->gbufferNormalDepthSrv.Reset();
+	impl_->gbufferDepthView.Reset();
+	for (int index = 0; index < 2; ++index) {
+		impl_->lightingTextures[index].Reset();
+		impl_->lightingSrvs[index].Reset();
+		impl_->lightingUavs[index].Reset();
+	}
+	impl_->importanceTexture.Reset();
+	impl_->importanceSrv.Reset();
+	impl_->importanceUav.Reset();
+	impl_->sceneTexture.Reset();
+	impl_->sceneSrv.Reset();
+	impl_->gbufferVertexShader.Reset();
+	impl_->gbufferPixelShader.Reset();
+	impl_->fullscreenVertexShader.Reset();
+	impl_->compositePixelShader.Reset();
+	impl_->importanceComputeShader.Reset();
+	impl_->traceComputeShader.Reset();
+	impl_->lightingConstants.Reset();
+	impl_->linearSampler.Reset();
+	impl_->lightingShadersReady = false;
 	if (impl_->window != nullptr && IsWindow(impl_->window)) {
 		DestroyWindow(impl_->window);
 		impl_->window = nullptr;

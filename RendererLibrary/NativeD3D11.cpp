@@ -139,6 +139,93 @@ RendererLibrary::LightState readLight(lua_State* state, int index) {
 	return light;
 }
 
+RendererLibrary::LightingSettings readLightingSettings(lua_State* state, int index) {
+	RendererLibrary::LightingSettings settings;
+	if (!lua_istable(state, index)) return settings;
+	const int tableIndex = lua_absindex(state, index);
+	const auto number = [&](const char* name, float fallback) {
+		lua_getfield(state, tableIndex, name);
+		float value = fallback;
+		if (lua_isnumber(state, -1)) {
+			const double parsed = lua_tonumber(state, -1);
+			if (std::isfinite(parsed)) value = static_cast<float>(parsed);
+		}
+		lua_pop(state, 1);
+		return value;
+	};
+	const auto integer = [&](const char* name, int fallback) {
+		lua_getfield(state, tableIndex, name);
+		int value = fallback;
+		if (lua_isnumber(state, -1)) {
+			const double parsed = lua_tonumber(state, -1);
+			if (std::isfinite(parsed)) value = static_cast<int>(parsed);
+		}
+		lua_pop(state, 1);
+		return value;
+	};
+	const auto boolean = [&](const char* name, bool fallback) {
+		lua_getfield(state, tableIndex, name);
+		bool value = fallback;
+		if (lua_isboolean(state, -1)) value = lua_toboolean(state, -1) != 0;
+		lua_pop(state, 1);
+		return value;
+	};
+
+	settings.enabled = boolean("enabled", settings.enabled);
+	settings.dynamicResolution = boolean("dynamicResolution", settings.dynamicResolution);
+	settings.allocationMode = integer("allocationMode", settings.allocationMode);
+	settings.targetFrameRate = number("targetFrameRate", settings.targetFrameRate);
+	settings.minimumSamplesPerPixel = integer("minimumSamplesPerPixel",
+		settings.minimumSamplesPerPixel);
+	settings.maximumSamplesPerPixel = integer("maximumSamplesPerPixel",
+		settings.maximumSamplesPerPixel);
+	settings.secondaryRayBudget = integer("secondaryRayBudget", settings.secondaryRayBudget);
+	settings.baseSpacing = number("baseSpacing", settings.baseSpacing);
+	settings.cameraDistanceInfluence = number("cameraDistanceInfluence",
+		settings.cameraDistanceInfluence);
+	settings.importanceInfluence = number("importanceInfluence",
+		settings.importanceInfluence);
+	settings.curvatureInfluence = number("curvatureInfluence",
+		settings.curvatureInfluence);
+	settings.adaptiveSamplingStrength = number("adaptiveSamplingStrength",
+		settings.adaptiveSamplingStrength);
+	settings.spectralSamples = integer("spectralSamples", settings.spectralSamples);
+	settings.thinFilmThicknessNm = number("thinFilmThicknessNm",
+		settings.thinFilmThicknessNm);
+	settings.thinFilmIndex = number("thinFilmIndex", settings.thinFilmIndex);
+	settings.volumetricStepSize = number("volumetricStepSize",
+		settings.volumetricStepSize);
+	settings.geodesicStepSize = number("geodesicStepSize", settings.geodesicStepSize);
+	settings.numericalErrorTolerance = number("numericalErrorTolerance",
+		settings.numericalErrorTolerance);
+	settings.temporalAccumulation = number("temporalAccumulation",
+		settings.temporalAccumulation);
+	settings.opticalCacheMegabytes = number("opticalCacheMegabytes",
+		settings.opticalCacheMegabytes);
+	settings.gpuMemoryBudgetMegabytes = number("gpuMemoryBudgetMegabytes",
+		settings.gpuMemoryBudgetMegabytes);
+	settings.lodBias = number("lodBias", settings.lodBias);
+	settings.spacetimeMassSolarMasses = number("spacetimeMassSolarMasses",
+		settings.spacetimeMassSolarMasses);
+	settings.exposure = number("exposure", settings.exposure);
+	settings.debugMode = integer("debugMode", settings.debugMode);
+	lua_getfield(state, tableIndex, "spacetimePosition");
+	if (lua_istable(state, -1)) {
+		for (int component = 0; component < 3; ++component) {
+			lua_rawgeti(state, -1, component + 1);
+			if (lua_isnumber(state, -1)) {
+				const double parsed = lua_tonumber(state, -1);
+				if (std::isfinite(parsed)) {
+					settings.spacetimePosition[component] = static_cast<float>(parsed);
+				}
+			}
+			lua_pop(state, 1);
+		}
+	}
+	lua_pop(state, 1);
+	return settings;
+}
+
 int createWorld(lua_State* state) {
 	auto* world = static_cast<LuaWorld*>(lua_newuserdata(state, sizeof(LuaWorld)));
 	new (world) LuaWorld{};
@@ -560,6 +647,16 @@ int viewportInput(lua_State* state) {
 	return 1;
 }
 
+int setLightingSettings(lua_State* state) {
+	auto& viewport = checkViewport(state, 1);
+	if (!lua_istable(state, 2)) {
+		return luaL_error(state, "Lighting settings must be a table");
+	}
+	viewport.viewport->setLightingSettings(readLightingSettings(state, 2));
+	lua_pushboolean(state, 1);
+	return 1;
+}
+
 int renderViewport(lua_State* state) {
 	auto& viewport = checkViewport(state, 1);
 	auto* world = checkWorld(state, 2);
@@ -614,6 +711,17 @@ int getRendererStats(lua_State* state) {
 	setInteger("gpuBatchCount", stats.gpuBatchCount);
 	setInteger("gpuBufferBytes", stats.gpuBufferBytes);
 	setInteger("msaaSamples", static_cast<std::uint64_t>(stats.msaaSamples));
+	lua_pushboolean(state, stats.lightingActive);
+	lua_setfield(state, -2, "lightingActive");
+	lua_pushboolean(state, stats.raySceneReady);
+	lua_setfield(state, -2, "raySceneReady");
+	setInteger("raySceneBytes", stats.raySceneBytes);
+	setInteger("raySceneVoxels", stats.raySceneVoxels);
+	setInteger("opticalLod", static_cast<std::uint64_t>(stats.opticalLod));
+	setInteger("averageSamplesPerPixel",
+		static_cast<std::uint64_t>(stats.averageSamplesPerPixel));
+	setNumber("lightingBudgetScale", stats.lightingBudgetScale);
+	setInteger("lightingDebugMode", static_cast<std::uint64_t>(stats.lightingDebugMode));
 	return 1;
 }
 
@@ -660,6 +768,7 @@ const luaL_Reg moduleFunctions[] = {
 	{"resizeViewport", resizeViewport},
 	{"destroyViewport", destroyViewport},
 	{"viewportInput", viewportInput},
+	{"setLightingSettings", setLightingSettings},
 	{"renderViewport", renderViewport},
 	{"getRendererStats", getRendererStats},
 	{"compileShaders", compileShaders},

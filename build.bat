@@ -17,7 +17,7 @@ call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b %errorlevel%
 
 if not exist modules\RendererLibrary mkdir modules\RendererLibrary
-cl /nologo /std:c++17 /EHsc /W4 /O2 /MD /DUNICODE /D_UNICODE /LD /Iinclude /Iinclude\lua RendererLibrary\VoxelWorld.cpp RendererLibrary\D3D11Renderer.cpp RendererLibrary\NativeD3D11.cpp /Fo:modules\RendererLibrary\ /Fe:modules\RendererLibrary\NativeD3D11.dll /link /LIBPATH:lib lua55.lib d3d11.lib dxgi.lib d3dcompiler.lib user32.lib comdlg32.lib
+cl /nologo /std:c++17 /EHsc /W4 /O2 /MD /DUNICODE /D_UNICODE /LD /Iinclude /Iinclude\lua RendererLibrary\VoxelWorld.cpp RendererLibrary\LightingFramework.cpp RendererLibrary\D3D11Renderer.cpp RendererLibrary\NativeD3D11.cpp /Fo:modules\RendererLibrary\ /Fe:modules\RendererLibrary\NativeD3D11.dll /link /LIBPATH:lib lua55.lib d3d11.lib dxgi.lib d3dcompiler.lib user32.lib comdlg32.lib
 
 if errorlevel 1 exit /b %errorlevel%
 
@@ -38,6 +38,8 @@ copy /Y "%~dp0modules\RendererLibrary\NativeD3D11.dll" "%OUTDIR%modules\Renderer
 if errorlevel 1 exit /b %errorlevel%
 if not exist "%OUTDIR%RendererLibrary" mkdir "%OUTDIR%RendererLibrary"
 copy /Y "%~dp0RendererLibrary\VoxelRenderer.hlsl" "%OUTDIR%RendererLibrary\VoxelRenderer.hlsl" >nul
+if errorlevel 1 exit /b %errorlevel%
+copy /Y "%~dp0RendererLibrary\RayTraceLighting.hlsl" "%OUTDIR%RendererLibrary\RayTraceLighting.hlsl" >nul
 if errorlevel 1 exit /b %errorlevel%
 if exist "%~dp0Shaders\" (
 	if not exist "%OUTDIR%Shaders" mkdir "%OUTDIR%Shaders"

@@ -26,7 +26,7 @@ function Profiler.finish(name)
 
 end
 
-function Profiler.record(logic, uiTime, interval)
+function Profiler.record(logic, uiTime, interval, renderer)
 
     if Profiler.paused then
         return
@@ -48,6 +48,14 @@ function Profiler.record(logic, uiTime, interval)
     sample.ui = math.max(0, uiTime)
     sample.total = sample.logic + sample.ui
     sample.interval = math.max(0, interval)
+    -- Renderer measurements arrive a few frames late from GPU timestamp queries.
+    sample.gpu = renderer and tonumber(renderer.gpuMs) or 0
+    sample.lightingSamples = renderer and tonumber(renderer.averageSamplesPerPixel) or 0
+    sample.opticalLod = renderer and tonumber(renderer.opticalLod) or 0
+    sample.lightingActive = renderer and renderer.lightingActive or false
+    sample.lightingBudget = renderer and tonumber(renderer.lightingBudgetScale) or 1
+    sample.raySceneBytes = renderer and tonumber(renderer.raySceneBytes) or 0
+    Profiler.renderer = renderer
 
     Profiler.count = math.min(
         Profiler.count + 1,

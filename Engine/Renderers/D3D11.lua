@@ -21,6 +21,67 @@ local slash = math.max(rootPath:match("^.*()/") or 0,
 	rootPath:match("^.*()\\") or 0)
 local rootDirectory = slash > 0 and rootPath:sub(1, slash) or ""
 local shaderPath = rootDirectory .. "RendererLibrary\\VoxelRenderer.hlsl"
+
+-- DPLR settings that are sent to the native ray tracer. Values are read from
+-- the RealTimeRender section; BakedRender keeps its own higher-accuracy profile.
+local lightingKeys = {
+	"enabled", "dynamicResolution", "allocationMode", "targetFrameRate",
+	"minimumSamplesPerPixel", "maximumSamplesPerPixel", "secondaryRayBudget",
+	"baseSpacing", "cameraDistanceInfluence", "importanceInfluence",
+	"curvatureInfluence", "adaptiveSamplingStrength", "spectralSamples",
+	"thinFilmThicknessNm", "thinFilmIndex", "volumetricStepSize",
+	"geodesicStepSize", "numericalErrorTolerance", "temporalAccumulation",
+	"opticalCacheMegabytes", "gpuMemoryBudgetMegabytes", "lodBias",
+	"spacetimeMassSolarMasses", "exposure", "debugMode"
+}
+
+local function readLightingSettings()
+	local function get(name)
+		return Settings.get("realtime" .. name)
+	end
+	local mode = get("LightingMode")
+	local settings = {
+		enabled = get("LightingEnabled"),
+		dynamicResolution = get("DynamicResolution"),
+		allocationMode = mode == "manual" and 1 or (mode == "hybrid" and 2 or 0),
+		targetFrameRate = Settings.get("targetFrameRate"),
+		minimumSamplesPerPixel = get("MinimumSamplesPerPixel"),
+		maximumSamplesPerPixel = get("MaximumSamplesPerPixel"),
+		secondaryRayBudget = get("SecondaryRayBudget"),
+		baseSpacing = get("BaseSpacing"),
+		cameraDistanceInfluence = get("CameraDistanceInfluence"),
+		importanceInfluence = get("ImportanceInfluence"),
+		curvatureInfluence = get("CurvatureInfluence"),
+		adaptiveSamplingStrength = get("AdaptiveSamplingStrength"),
+		spectralSamples = get("SpectralSamples"),
+		thinFilmThicknessNm = get("ThinFilmThicknessNm"),
+		thinFilmIndex = get("ThinFilmIndex"),
+		volumetricStepSize = get("VolumetricStepSize"),
+		geodesicStepSize = get("GeodesicStepSize"),
+		numericalErrorTolerance = get("NumericalErrorTolerance"),
+		temporalAccumulation = get("TemporalAccumulation"),
+		opticalCacheMegabytes = get("OpticalCacheMB"),
+		gpuMemoryBudgetMegabytes = get("GpuMemoryBudgetMB"),
+		lodBias = get("OpticalLodBias"),
+		spacetimeMassSolarMasses = get("SpacetimeMassSolarMasses"),
+		exposure = get("Exposure"),
+		debugMode = get("LightingDebugView"),
+		spacetimePosition = {get("SpacetimeX"), get("SpacetimeY"), get("SpacetimeZ")}
+	}
+	return settings
+end
+
+local function lightingSignature(settings)
+	local parts = {}
+	for _, key in ipairs(lightingKeys) do
+		parts[#parts + 1] = tostring(settings[key])
+	end
+	local position = settings.spacetimePosition
+	parts[#parts + 1] = string.format("%s,%s,%s", tostring(position[1]),
+		tostring(position[2]), tostring(position[3]))
+	return table.concat(parts, "|")
+end
+
 local nativeLibrary = c.Library(
     rootDirectory .. "modules\\RendererLibrary\\NativeD3D11.dll"
 )
@@ -61,6 +122,18 @@ function D3D11.createViewport(parent)
 
 	local viewport = {id = id}
 
+	function viewport:applyLightingSettings()
+		if not self.id then return false end
+		local settings = readLightingSettings()
+		local signature = lightingSignature(settings)
+		if signature == self.lightingSignature then return false end
+		NativeD3D11.setLightingSettings(self.id, settings)
+		self.lightingSignature = signature
+		return true
+	end
+
+	viewport:applyLightingSettings()
+
 	function viewport:resize(width, height)
 		if not self.id then return true end
 		if width < 1 or height < 1 then
@@ -95,6 +168,8 @@ function D3D11.createViewport(parent)
 
 	function viewport:update(world, camera, light, gridScale, wireframe)
 		if not self.id then return 0, 0 end
+		-- Apply live DPLR changes once per changed configuration.
+		self:applyLightingSettings()
 		-- [CHANGE 001-03] Anti-aliasing: viewport MSAA supersampling via settings
 		local antiAliasingSamples = Settings.get("antiAliasing") == true and 4 or 1
 		local fps, frameTimeMilliseconds = NativeD3D11.renderViewport(

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "LightingFramework.h"
 #include "VoxelWorld.h"
 
 #ifndef NOMINMAX
@@ -52,6 +53,16 @@ struct RenderStats {
 	std::size_t gpuBatchCount{};
 	std::uint64_t gpuBufferBytes{};
 	int msaaSamples{1};
+	// Hybrid ray-traced lighting state. When lightingActive is false the
+	// forward raster path is used and the remaining fields are zero.
+	bool lightingActive{};
+	bool raySceneReady{};
+	std::size_t raySceneBytes{};
+	std::size_t raySceneVoxels{};
+	int opticalLod{};
+	int averageSamplesPerPixel{};
+	float lightingBudgetScale{1.0f};
+	int lightingDebugMode{};
 };
 
 class D3D11Viewport {
@@ -73,6 +84,10 @@ public:
 	RenderStats renderStats() const;
 	bool compileShaders(std::string& error);
 	bool compileProjectShaders(std::string& error);
+	// Applies DPLR / ray-tracing settings. Values are clamped; the change resets
+	// temporal history so stale samples are never blended with a new configuration.
+	void setLightingSettings(const LightingSettings& settings);
+	LightingSettings lightingSettings() const;
 	void setShaderMessage(std::string message);
 	std::string takeShaderMessage();
 	void destroy() noexcept;
@@ -82,6 +97,9 @@ private:
 	explicit D3D11Viewport(std::unique_ptr<Impl> impl);
 	bool releaseTargets();
 	bool createTargets(int width, int height, std::string& error);
+	bool compileLightingShaders(std::string& error);
+	bool ensureLightingTargets(int width, int height, std::string& error);
+	bool ensureRayScene(const VoxelWorld& world, float gridScale, std::string& error);
 	std::unique_ptr<Impl> impl_;
 };
 

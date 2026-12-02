@@ -921,15 +921,19 @@ end
 
 function WindowManager.update()
 
+    local stage = rawget(_G, "diagStage") or function() end
     local actions = pending
     pending = {}
+    stage("WM: pending actions=" .. #actions)
 
     for _, action in ipairs(actions) do
         action()
     end
 
     if layoutDirty then
+        stage("WM: updateLayout")
         WindowManager.updateLayout()
+        stage("WM: updateLayout done")
     end
 
     for resource in pairs(updatedResources) do
@@ -955,6 +959,7 @@ function WindowManager.update()
             end
 
             local content = instance.content
+            stage("WM: update window " .. tostring(instance.id))
 
             if content.updateViews then
                 local resource = instance.contentResource

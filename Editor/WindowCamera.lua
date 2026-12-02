@@ -204,7 +204,8 @@ function WindowCamera:updateViews(views)
 	}
 	local gridScale = rawget(_G, "globalVoxelGridScale") or 0.4
 	local world = rawget(_G, "voxelWorld")
-	if not world then return end
+	local stage = rawget(_G, "diagStage") or function() end
+	if not world then stage("camera: no voxelWorld yet") return end
 
 	for _, view in ipairs(views) do
 		if view.viewport then
@@ -215,16 +216,21 @@ function WindowCamera:updateViews(views)
 			view.wireframe = Settings.get("realtimeRenderMode") == "wireframe"
 			view.wireframeButton.text = view.wireframe
 				and "Wireframe: On" or "Wireframe: Off"
+			stage("camera: readInput")
 			local input = updateCameraFromInput(view, cameraObject, deltaTime)
+			stage("camera: selection")
 			updateVoxelSelection(view, world, camera, input, gridScale)
 			local selectedVoxels = rawget(_G, "selectedVoxels") or {}
 			if not view.selectionStart then
 				view.selectionStatus.text = #selectedVoxels .. " voxels selected; drag box to select"
 			end
+			stage("camera: viewport:update (native render)")
 			local ok, fps, frameTimeMilliseconds = xpcall(function()
 				return view.viewport:update(world, camera, lightRay, gridScale, view.wireframe)
 			end, debug.traceback)
+			stage("camera: render returned ok=" .. tostring(ok))
 			if ok then view.viewport:sendToBack() end
+			stage("camera: after sendToBack")
 			if not ok then
 				Logger.error("Viewport render failed:\n" .. tostring(fps))
 			elseif view.windowInstance and Settings.get("showFrameStatistics") then

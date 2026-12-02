@@ -14,7 +14,8 @@ local channelNames = {
     "logic",
     "ui",
     "total",
-    "interval"
+    "interval",
+    "gpu"
 }
 
 function Profiler.new(config)
@@ -59,6 +60,7 @@ function Profiler:build(parent)
 
     for _, name in ipairs(channelNames) do
         local configured = graphConfig.channels[name]
+            or {visible = name == "gpu", color = 0x66D9C8FF}
         channels[name] = {
             visible = configured.visible,
             color = configured.color
@@ -428,14 +430,30 @@ function Profiler:draw(view)
         fps = 1000 / interval.average
     end
 
+    local renderer = Backend.getSample(0)
+    local lightingText
+    if renderer and renderer.lightingActive then
+        lightingText = string.format(
+            " | GPU %.2f ms | RT %.0f spp LOD %d budget %.2f | optical %.1f MB",
+            renderer.gpu or 0,
+            renderer.lightingSamples or 0,
+            renderer.opticalLod or 0,
+            renderer.lightingBudget or 1,
+            (renderer.raySceneBytes or 0) / 1048576)
+    else
+        lightingText = string.format(" | GPU %.2f ms | Raster reference",
+            renderer and renderer.gpu or 0)
+    end
+
     view.stats.text = string.format(
 
-        "Logic %.3f ms | UI %.3f ms | %.1f Hz | Peak %.3f ms",
+        "Logic %.3f ms | UI %.3f ms | %.1f Hz | Peak %.3f ms%s",
 
         logic.current,
         uiTime.current,
         fps,
-        stats.max
+        stats.max,
+        lightingText
 
     )
 

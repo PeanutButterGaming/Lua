@@ -2,8 +2,10 @@
 #include "../Morton.h"
 #include "../RenderingPhysics.h"
 #include "../Spacetime.h"
+#include "../LightingFramework.h"
 #include "../D3D11Renderer.h"
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -327,6 +329,127 @@ int main() {
 		assert(world.castRay({-3.0, 0.5, 0.5}, {1.0, 0.0, 0.0}, 4.0, hit));
 		assert(hit.material == 3 && hit.x == -1 && hit.distance == 2.0);
 		assert(!world.castRay({-3.0, 0.5, 0.5}, {0.0, 0.0, 0.0}, 4.0, hit));
+	}
+
+	{
+		using namespace RendererLibrary;
+		// DPLR settings are sanitised before they reach the GPU: hostile or
+		// nonsensical values must become finite and usable, never crash the render
+		// pass or starve the sample budget.
+		LightingSettings hostile;
+		hostile.enabled = true;
+		hostile.minimumSamplesPerPixel = -5;
+		hostile.maximumSamplesPerPixel = 10000;
+		hostile.spectralSamples = 999;
+		hostile.temporalAccumulation = 3.0f;
+		hostile.numericalErrorTolerance = 0.0f;
+		hostile.exposure = -1.0f;
+		hostile.spacetimeMassSolarMasses = -4.0f;
+		hostile.thinFilmIndex = 0.0f;
+		hostile.lodBias = 99.0f;
+		hostile.adaptiveSamplingStrength = -2.0f;
+		hostile.geodesicStepSize = 0.0f;
+		const auto sanitized = sanitizeLightingSettings(hostile);
+		assert(sanitized.minimumSamplesPerPixel >= 1);
+		assert(sanitized.maximumSamplesPerPixel >= sanitized.minimumSamplesPerPixel);
+		assert(sanitized.secondaryRayBudget >= 0);
+		assert(sanitized.spectralSamples >= 1 && sanitized.spectralSamples <= 32);
+		assert(sanitized.temporalAccumulation >= 0.0f && sanitized.temporalAccumulation < 1.0f);
+		assert(sanitized.numericalErrorTolerance > 0.0f);
+		assert(sanitized.exposure > 0.0f);
+		assert(sanitized.spacetimeMassSolarMasses >= 0.0f);
+		assert(sanitized.thinFilmIndex > 0.0f);
+		assert(sanitized.geodesicStepSize > 0.0f);
+		assert(sanitized.adaptiveSamplingStrength >= 0.0f);
+		assert(std::abs(sanitized.lodBias) <= 4.0f);
+		assert(opticalCacheBudgetBytes(sanitized) > 0);
+
+		// The GPU-time budget controller raises resolution with headroom, lowers it
+		// when over budget and always stays inside [0.25, 4].
+		assert(adjustBudgetScale(1.0f, 2.0, 12.0) > 1.0f);
+		assert(adjustBudgetScale(1.0f, 20.0, 12.0) < 1.0f);
+		assert(adjustBudgetScale(1.0f, 2.0, 12.0) <= 4.0f);
+		assert(adjustBudgetScale(1.0f, 100.0, 12.0) >= 0.25f);
+
+		// Importance is bounded, and distance alone must not erase a significant
+		// surface: a near, bright sample outranks a distant one, but the distant
+		// sample still receives non-zero importance.
+		LightingSettings importanceSettings;
+		ImportanceSample nearSample;
+		nearSample.distanceToCamera = 5.0;
+		nearSample.luminance = 1.0;
+		nearSample.reflectivity = 1.0;
+		nearSample.luminanceGradient = 0.5;
+		ImportanceSample farSample = nearSample;
+		farSample.distanceToCamera = 500.0;
+		const double nearImportance = estimateImportance(nearSample, importanceSettings);
+		const double farImportance = estimateImportance(farSample, importanceSettings);
+		assert(nearImportance >= 0.0 && nearImportance <= 1.0);
+		assert(farImportance >= 0.0 && farImportance <= 1.0);
+		assert(nearImportance >= farImportance);
+		assert(farImportance > 0.0);
+		assert(samplesForImportance(1.0, importanceSettings)
+			>= samplesForImportance(0.0, importanceSettings));
+		assert(opticalLodForImportance(0.0, importanceSettings) >= 0);
+		assert(opticalLodForImportance(1.0, importanceSettings) <= 4);
+	}
+
+	{
+		// Spectral helpers stay finite and normalized across the visible band, and
+		// a white material must reconstruct as a neutral (flat) spectrum.
+		const auto scale = RendererLibrary::Spectral::uniformSpectrumScale();
+		for (double value : scale) assert(std::isfinite(value) && value > 0.0);
+		const std::array<double, 3> white{1.0, 1.0, 1.0};
+		for (double wavelength = 380.0; wavelength <= 720.0; wavelength += 10.0) {
+			const double reflectance =
+				RendererLibrary::Spectral::reflectanceAtWavelength(white, wavelength);
+			assert(std::isfinite(reflectance) && reflectance >= 0.0 && reflectance <= 1.0);
+			const double film = RendererLibrary::Spectral::thinFilmReflectance(
+				wavelength, 100.0e-9, 1.38);
+			assert(std::isfinite(film) && film >= 0.0 && film <= 1.0);
+		}
+		const auto basis = RendererLibrary::Spectral::reflectanceBasisWeights(532.0);
+		assert(std::abs(basis[0] + basis[1] + basis[2] - 1.0) < 1.0e-12);
+	}
+
+	{
+		// The GPU ray scene mirrors the voxel world without per-voxel lighting
+		// records: empty cells stay 0 and occupied cells keep their material id.
+		using namespace RendererLibrary;
+		VoxelWorld world;
+		world.setBlock(0, 0, 0, 2);
+		world.setBlock(1, 0, 0, 3);
+		world.setBlock(2, 0, 0, 3);
+		world.setBlock(1, 1, 0, 3);
+		const RayScene scene = buildRayScene(world, 0.5f, 64);
+		assert(scene.gridScale == 0.5f);
+		assert(scene.stride == 1);
+		assert(scene.originX == 0 && scene.originY == 0 && scene.originZ == 0);
+		assert(scene.sizeX >= 3 && scene.sizeY >= 2 && scene.sizeZ >= 1);
+		assert(!scene.empty());
+		assert(scene.revision == world.revision());
+		assert(raySceneBytes(scene) >= scene.materials.size());
+		const auto at = [&](int x, int y, int z) -> std::uint8_t {
+			if (x < 0 || y < 0 || z < 0 || x >= scene.sizeX || y >= scene.sizeY
+				|| z >= scene.sizeZ) {
+				return 0;
+			}
+			return scene.materials[static_cast<std::size_t>(x)
+				+ static_cast<std::size_t>(scene.sizeX)
+				* (static_cast<std::size_t>(y) + static_cast<std::size_t>(scene.sizeY)
+					* static_cast<std::size_t>(z))];
+		};
+		assert(at(0, 0, 0) == 2);
+		assert(at(1, 0, 0) == 3);
+		assert(at(2, 0, 0) == 3);
+		assert(at(1, 1, 0) == 3);
+		assert(at(0, 1, 0) == 0);
+		assert(at(3, 0, 0) == 0);
+
+		// Downsampling keeps the scene inside the requested dimension budget.
+		const RayScene coarse = buildRayScene(world, 0.5f, 8);
+		assert(coarse.sizeX <= 8 && coarse.sizeY <= 8 && coarse.sizeZ <= 8);
+		assert(coarse.stride >= 1);
 	}
 
 	if (!runViewportLifecycleTest()) return 1;
