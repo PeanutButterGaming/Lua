@@ -66,6 +66,10 @@ struct RayHit {
 
 class VoxelWorld {
 public:
+	VoxelWorld();
+	VoxelWorld(const VoxelWorld&) = delete;
+	VoxelWorld& operator=(const VoxelWorld&) = delete;
+	std::uint64_t identity() const noexcept { return identity_; }
 	bool setBlock(std::int64_t x, std::int64_t y, std::int64_t z, std::uint16_t material);
 	std::uint16_t getBlock(std::int64_t x, std::int64_t y, std::int64_t z) const noexcept;
 	std::size_t rebuildDirtyMeshes(std::size_t chunkLimit = 4);
@@ -92,6 +96,7 @@ private:
 	mutable std::vector<ChunkKey> mortonOrderedChunkKeys_;
 	mutable bool mortonOrderDirty_{true};
 	std::uint64_t revision_{};
+	const std::uint64_t identity_;
 };
 
 }

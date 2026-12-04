@@ -69,7 +69,7 @@ LightingSettings sanitizeLightingSettings(const LightingSettings& settings) {
 	}
 	result.exposure = static_cast<float>(
 		clampFinite(result.exposure, 0.001, 100.0, 1.0));
-	result.debugMode = clampInteger(result.debugMode, 0, 3, 0);
+	result.debugMode = clampInteger(result.debugMode, 0, 6, 0);
 	return result;
 }
 

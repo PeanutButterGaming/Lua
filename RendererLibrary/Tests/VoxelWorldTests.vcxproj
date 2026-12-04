@@ -83,6 +83,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
 	<ClCompile Include="VoxelWorldTests.cpp" />
+	<ClCompile Include="LightingShaderTests.cpp" />
 	<ClCompile Include="..\D3D11Renderer.cpp" />
 	<ClCompile Include="..\LightingFramework.cpp" />
 	<ClCompile Include="..\VoxelWorld.cpp" />

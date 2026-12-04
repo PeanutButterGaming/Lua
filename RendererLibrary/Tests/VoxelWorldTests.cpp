@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -22,7 +23,17 @@ using RendererLibrary::Mesh;
 using RendererLibrary::RayHit;
 using RendererLibrary::VoxelWorld;
 
+bool runLightingShaderTests();
+
 namespace {
+
+void pumpMessages() {
+	MSG message{};
+	while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+		TranslateMessage(&message);
+		DispatchMessageW(&message);
+	}
+}
 
 // Regression test for the DXGI_ERROR_INVALID_CALL (0x887A0001) resize failure:
 // a cached reference to swap-chain buffer 0 used to remain alive when
@@ -52,6 +63,7 @@ bool runViewportLifecycleTest() {
 		std::filesystem::path(__FILE__)).parent_path().parent_path()
 		/ L"VoxelRenderer.hlsl";
 	std::string error;
+	const auto creationStart = std::chrono::steady_clock::now();
 	auto viewport = RendererLibrary::D3D11Viewport::create(parent, 400, 300,
 		shaderPath.wstring(), error);
 	if (!viewport) {
@@ -62,6 +74,24 @@ bool runViewportLifecycleTest() {
 	}
 
 	bool ok = true;
+	const auto expect = [&](bool condition, const char* message) {
+		if (!condition) {
+			std::cerr << message << '\n';
+			ok = false;
+		}
+	};
+	expect(std::chrono::steady_clock::now() - creationStart < std::chrono::seconds(5),
+		"Viewport creation blocked on lighting shader compilation");
+	// A second view must share compilation, and closing it while the worker is
+	// running must neither wait for the compiler nor leave a dangling viewport.
+	const auto duplicateStart = std::chrono::steady_clock::now();
+	auto duplicate = RendererLibrary::D3D11Viewport::create(parent, 64, 64,
+		shaderPath.wstring(), error);
+	expect(duplicate != nullptr, "Could not create a second viewport");
+	if (duplicate) duplicate->destroy();
+	duplicate.reset();
+	expect(std::chrono::steady_clock::now() - duplicateStart < std::chrono::seconds(5),
+		"Creating/closing a duplicate waited for shader compilation");
 	const auto expectResize = [&](int width, int height) {
 		std::string resizeError;
 		if (!viewport->resize(width, height, resizeError)) {
@@ -89,6 +119,53 @@ bool runViewportLifecycleTest() {
 	expectResize(600, 400);   // deferred while minimized
 	ShowWindow(parent, SW_RESTORE);
 	expectResize(600, 400);
+
+	expectResize(64, 64);
+	VoxelWorld firstWorld;
+	firstWorld.setBlock(0, 0, 0, 1);
+	firstWorld.setBlock(1, 0, 0, 1);
+	VoxelWorld secondWorld;
+	secondWorld.setBlock(0, 0, 0, 2);
+	secondWorld.setBlock(10, 0, 0, 2);
+	expect(firstWorld.revision() == secondWorld.revision(), "Test requires matching revisions");
+	expect(firstWorld.identity() != secondWorld.identity(), "World identities must be distinct");
+	RendererLibrary::LightingSettings lighting;
+	lighting.enabled = true;
+	lighting.minimumSamplesPerPixel = lighting.maximumSamplesPerPixel = 1;
+	lighting.secondaryRayBudget = 0;
+	viewport->setLightingSettings(lighting);
+	const auto render = [&](VoxelWorld& world, bool wireframe) {
+		double fps = 0.0, frameTime = 0.0;
+		std::string renderError;
+		if (!viewport->render(world, {}, {}, 0.4f, 4, wireframe, 1,
+			fps, frameTime, renderError)) {
+			std::cerr << "Viewport render failed: " << renderError << '\n';
+			ok = false;
+		}
+	};
+	const auto compileDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+	do {
+		pumpMessages();
+		render(firstWorld, false);
+		if (viewport->renderStats().lightingActive) break;
+		Sleep(10);
+	} while (ok && std::chrono::steady_clock::now() < compileDeadline);
+	expect(viewport->renderStats().lightingActive, "Lighting compilation did not complete");
+	if (!viewport->renderStats().lightingActive) std::cerr << viewport->takeShaderMessage() << '\n';
+	expect(viewport->renderStats().raySceneVoxels == 2, "Unexpected first ray-scene extent");
+	render(secondWorld, false);
+	expect(viewport->renderStats().raySceneVoxels == 11,
+		"World replacement reused the previous lighting volume");
+	expect(viewport->renderStats().bufferUploads > 0,
+		"World replacement reused the previous geometry buffers");
+	render(secondWorld, true);
+	expect(!viewport->renderStats().lightingActive, "Wireframe must use the forward pipeline");
+	render(secondWorld, false);
+	expect(viewport->renderStats().lightingActive, "Solid mode did not restore lighting");
+	lighting.enabled = false;
+	viewport->setLightingSettings(lighting);
+	render(secondWorld, false);
+	expect(!viewport->renderStats().lightingActive, "Disabling lighting did not restore raster rendering");
 
 	viewport->destroy();
 	viewport.reset();
@@ -363,6 +440,11 @@ int main() {
 		assert(sanitized.adaptiveSamplingStrength >= 0.0f);
 		assert(std::abs(sanitized.lodBias) <= 4.0f);
 		assert(opticalCacheBudgetBytes(sanitized) > 0);
+		for (int mode = 0; mode <= 6; ++mode) {
+			LightingSettings debug;
+			debug.debugMode = mode;
+			assert(sanitizeLightingSettings(debug).debugMode == mode);
+		}
 
 		// The GPU-time budget controller raises resolution with headroom, lowers it
 		// when over budget and always stays inside [0.25, 4].
@@ -453,6 +535,7 @@ int main() {
 	}
 
 	if (!runViewportLifecycleTest()) return 1;
+	if (!runLightingShaderTests()) return 1;
 
 	std::cout << "C++ voxel, Morton, optical physics and photodetection checks passed\n";
 	return 0;

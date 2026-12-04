@@ -36,6 +36,7 @@ cbuffer LightingConstants : register(b1)
     float4 targetParams;        // x width, y height, z tile size, w unused
     float4 spectralScale;       // xyz linear-sRGB scale for a uniform spectrum, w unused
     float4 lodParams;           // x reference distance, y min samples, z max samples, w lod bias
+    float4 integrationParams;   // x geodesic step, y error tolerance, z volumetric step, w max geodesic steps
 };
 
 Texture3D<uint> SceneMaterials : register(t0);
@@ -342,6 +343,180 @@ float3 BendDirection(float3 origin, float3 direction)
     return normalize(direction + normalize(offset) * limit);
 }
 
+// ---------------------------------------------------------------------------
+// Adaptive null-geodesic integration
+//
+// Far from the hole the analytic weak-field deflection above is accurate and
+// cheap. Close to the photon sphere the small-angle limit breaks down, so the
+// ray is integrated with RK4 on the Cartesian null-geodesic equation
+//
+//     d2x/dl2 = -1.5 * h^2 * r_s * x / r^5
+//
+// where h = |x cross v| is the conserved specific angular momentum. The step
+// shrinks with radius (integrationParams.x, y) so work is concentrated on the
+// rays that actually feel strong curvature.
+// ---------------------------------------------------------------------------
+uint SceneMaterialAt(float3 worldPosition)
+{
+    const float texelScale = sceneOrigin.w * max(sceneSize.w, 1.0);
+    if (texelScale <= 0.0 || sceneSize.x <= 0.0 || sceneSize.y <= 0.0
+        || sceneSize.z <= 0.0)
+    {
+        return 0u;
+    }
+    const float3 local = (worldPosition - sceneOrigin.xyz) / texelScale;
+    if (local.x < 0.0 || local.y < 0.0 || local.z < 0.0
+        || local.x >= sceneSize.x || local.y >= sceneSize.y || local.z >= sceneSize.z)
+    {
+        return 0u;
+    }
+    return SceneMaterials.Load(int4(int3(floor(local)), 0));
+}
+
+float3 SceneNormalAt(float3 worldPosition, float3 fallbackDirection)
+{
+    const float texelScale = sceneOrigin.w * max(sceneSize.w, 1.0);
+    const float epsilon = max(texelScale, 1.0e-4);
+    const float3 dx = float3(epsilon, 0.0, 0.0);
+    const float3 dy = float3(0.0, epsilon, 0.0);
+    const float3 dz = float3(0.0, 0.0, epsilon);
+    const float3 normal = float3(
+        SceneMaterialAt(worldPosition + dx) != 0u ? 1.0 : 0.0,
+        SceneMaterialAt(worldPosition + dy) != 0u ? 1.0 : 0.0,
+        SceneMaterialAt(worldPosition + dz) != 0u ? 1.0 : 0.0)
+        - float3(
+            SceneMaterialAt(worldPosition - dx) != 0u ? 1.0 : 0.0,
+            SceneMaterialAt(worldPosition - dy) != 0u ? 1.0 : 0.0,
+            SceneMaterialAt(worldPosition - dz) != 0u ? 1.0 : 0.0);
+    if (dot(normal, normal) < 1.0e-8) return normalize(-fallbackDirection);
+    return normalize(normal);
+}
+
+float3 GeodesicAcceleration(float3 offset, float h2)
+{
+    const float r2 = max(dot(offset, offset), 1.0e-8);
+    const float r = sqrt(r2);
+    const float denominator = r2 * r2 * r + 1.0e-8;
+    return offset * (-1.5 * h2 * spacetimeParams.w / denominator);
+}
+
+struct GeodesicTrace
+{
+    bool captured;
+    bool hit;
+    uint material;
+    float3 direction;
+    float3 worldPosition;
+    float3 normal;
+};
+
+GeodesicTrace TraceGeodesic(float3 origin, float3 direction, float maxDistance)
+{
+    GeodesicTrace result;
+    result.captured = false;
+    result.hit = false;
+    result.material = 0u;
+    result.direction = direction;
+    result.worldPosition = origin;
+    result.normal = -direction;
+
+    const float schwarzschildRadius = spacetimeParams.w;
+    if (schwarzschildRadius <= 0.0)
+    {
+        const VoxelHit straight = TraceVoxels(origin, direction, maxDistance);
+        result.hit = straight.hit;
+        result.material = straight.material;
+        result.worldPosition = straight.worldPosition;
+        result.normal = straight.normal;
+        return result;
+    }
+
+    float3 position = origin - spacetimeParams.xyz;
+    float3 velocity = direction;
+    const float3 angularMomentum = cross(position, velocity);
+    const float h2 = dot(angularMomentum, angularMomentum);
+    const float impact = length(angularMomentum);
+
+    // Analytic weak-field path: accurate while the impact parameter is well
+    // outside the strong-field region and much cheaper than integration.
+    if (impact > max(8.0 * schwarzschildRadius, 1.0))
+    {
+        const float3 bent = BendDirection(origin, direction);
+        const VoxelHit straight = TraceVoxels(origin, bent, maxDistance);
+        result.hit = straight.hit;
+        result.material = straight.material;
+        result.worldPosition = straight.worldPosition;
+        result.normal = straight.normal;
+        result.direction = bent;
+        return result;
+    }
+
+    const float baseStep = max(integrationParams.x, schwarzschildRadius * 0.02);
+    // Lower tolerance values shrink the step and buy accuracy near the hole.
+    const float toleranceScale = clamp(integrationParams.y / 0.01, 0.25, 4.0);
+    const int stepLimit = max(int(integrationParams.w), 8);
+    float travelled = 0.0;
+    int step = 0;
+    bool finished = false;
+    while (step < stepLimit && !finished)
+    {
+        const float radius = length(position);
+        if (radius <= schwarzschildRadius)
+        {
+            result.captured = true;
+            result.direction = normalize(velocity);
+            return result;
+        }
+
+        float dt = baseStep * clamp(radius / (4.0 * schwarzschildRadius), 0.25, 8.0);
+        dt = max(dt * toleranceScale, schwarzschildRadius * 0.01);
+        // Never step across the horizon in one go.
+        dt = min(dt, max(radius - schwarzschildRadius * 1.05, baseStep * 0.05));
+
+        const float3 k1v = GeodesicAcceleration(position, h2);
+        const float3 p2 = position + velocity * (0.5 * dt);
+        const float3 v2 = velocity + k1v * (0.5 * dt);
+        const float3 k2v = GeodesicAcceleration(p2, h2);
+        const float3 p3 = position + v2 * (0.5 * dt);
+        const float3 v3 = velocity + k2v * (0.5 * dt);
+        const float3 k3v = GeodesicAcceleration(p3, h2);
+        const float3 p4 = position + v3 * dt;
+        const float3 v4 = velocity + k3v * dt;
+        const float3 k4v = GeodesicAcceleration(p4, h2);
+
+        const float3 newPosition = position
+            + (velocity + 2.0 * v2 + 2.0 * v3 + v4) * (dt / 6.0);
+        const float3 newVelocity = normalize(velocity
+            + (k1v + 2.0 * k2v + 2.0 * k3v + k4v) * (dt / 6.0));
+
+        const float3 midpoint = (position + newPosition) * 0.5 + spacetimeParams.xyz;
+        const uint midpointMaterial = SceneMaterialAt(midpoint);
+        const float3 endPosition = newPosition + spacetimeParams.xyz;
+        const uint endMaterial = SceneMaterialAt(endPosition);
+        if (midpointMaterial != 0u || endMaterial != 0u)
+        {
+            const float3 hitPosition = midpointMaterial != 0u ? midpoint : endPosition;
+            result.hit = true;
+            result.material = midpointMaterial != 0u ? midpointMaterial : endMaterial;
+            result.worldPosition = hitPosition;
+            result.normal = SceneNormalAt(hitPosition, newVelocity);
+            result.direction = newVelocity;
+            return result;
+        }
+
+        position = newPosition;
+        velocity = newVelocity;
+        travelled += dt;
+        ++step;
+        if (travelled >= maxDistance) finished = true;
+    }
+
+    result.direction = normalize(velocity);
+    result.worldPosition = position + spacetimeParams.xyz;
+    result.normal = -result.direction;
+    return result;
+}
+
 float3 PaletteAlbedo(uint material)
 {
     // Mirrors RendererLibrary::materialPropertiesForId for the built-in palette.
@@ -396,19 +571,18 @@ float3 ShadeSurface(float3 position, float3 normal, float3 albedo, float3 viewDi
         int bounce = 0;
         while (bounce < secondaryRays)
         {
-            const float3 bounceDirection = BendDirection(position,
-                CosineHemisphere(normal, state));
-            const VoxelHit hit = TraceVoxels(position + normal * 1.0e-3, bounceDirection,
-                opticalParams.w);
+            const float3 bounceDirection = CosineHemisphere(normal, state);
+            const GeodesicTrace hit = TraceGeodesic(position + normal * 1.0e-3,
+                bounceDirection, opticalParams.w);
             if (hit.hit)
             {
                 const float3 hitAlbedo = PaletteAlbedo(hit.material);
                 result += albedo * hitAlbedo * DirectLightAt(hit.worldPosition,
                     hit.normal, hitAlbedo, state) / float(secondaryRays);
             }
-            else
+            else if (!hit.captured)
             {
-                result += albedo * SkyRadiance(bounceDirection) / float(secondaryRays);
+                result += albedo * SkyRadiance(hit.direction) / float(secondaryRays);
             }
             ++bounce;
         }
@@ -416,8 +590,8 @@ float3 ShadeSurface(float3 position, float3 normal, float3 albedo, float3 viewDi
         // Specular reflection, integrated over the sampled spectrum so thin-film
         // interference and Fresnel behave per wavelength.
         const float3 reflected = reflect(viewDirection, normal);
-        const VoxelHit specularHit = TraceVoxels(position + normal * 1.0e-3,
-            BendDirection(position, reflected), opticalParams.w);
+        const GeodesicTrace specularHit = TraceGeodesic(position + normal * 1.0e-3,
+            reflected, opticalParams.w);
         float3 specularRadiance;
         if (specularHit.hit)
         {
@@ -425,9 +599,13 @@ float3 ShadeSurface(float3 position, float3 normal, float3 albedo, float3 viewDi
             specularRadiance = hitAlbedo * 0.35
                 + DirectLightAt(specularHit.worldPosition, specularHit.normal, hitAlbedo, state);
         }
+        else if (specularHit.captured)
+        {
+            specularRadiance = float3(0.0, 0.0, 0.0);
+        }
         else
         {
-            specularRadiance = SkyRadiance(reflected);
+            specularRadiance = SkyRadiance(specularHit.direction);
         }
         const uint spectralSamples = uint(clamp(dplrParams.y, 1.0, 8.0));
         const float cosTheta = saturate(dot(normal, -viewDirection));
@@ -613,7 +791,31 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
     float3 colour = float3(0.0, 0.0, 0.0);
     if (normalDepth.w <= 0.0)
     {
-        colour = SkyRadiance(viewDirection);
+        // Background pixels still traverse the bent space-time path, so a black
+        // hole lenses the sky and can occlude it entirely (photon capture).
+        if (spacetimeParams.w > 0.0)
+        {
+            const GeodesicTrace bent = TraceGeodesic(cameraPosition.xyz, viewDirection,
+                opticalParams.w);
+            if (bent.captured)
+            {
+                colour = float3(0.0, 0.0, 0.0);
+            }
+            else if (bent.hit)
+            {
+                const float3 hitAlbedo = PaletteAlbedo(bent.material);
+                colour = hitAlbedo * 0.04
+                    + DirectLightAt(bent.worldPosition, bent.normal, hitAlbedo, state);
+            }
+            else
+            {
+                colour = SkyRadiance(bent.direction);
+            }
+        }
+        else
+        {
+            colour = SkyRadiance(viewDirection);
+        }
     }
     else
     {
@@ -692,7 +894,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         colour = lerp(colour, float3(metric, metric, metric), 0.9);
     }
 
-    OutputLighting[pixel] = float4(max(colour * temporalParams.y, 0.0), 1.0);
+    // History stores radiance, so exposure is applied only during presentation.
+    OutputLighting[pixel] = float4(max(colour, 0.0), 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -725,6 +928,6 @@ float3 AcesTonemap(float3 colour)
 float4 CompositePS(FullscreenOutput input) : SV_TARGET
 {
     const float3 hdr = LightingTexture.SampleLevel(LinearSampler, input.uv, 0).rgb;
-    const float3 mapped = AcesTonemap(hdr);
+    const float3 mapped = AcesTonemap(hdr * temporalParams.y);
     return float4(pow(mapped, 1.0 / 2.2), 1.0);
 }

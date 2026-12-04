@@ -2,6 +2,7 @@
 #include "Morton.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -134,6 +135,11 @@ std::size_t ChunkKeyHash::operator()(const ChunkKey& key) const noexcept {
 
 std::size_t Mesh::vertexCount() const noexcept { return meshVertexCount(*this); }
 std::size_t Mesh::indexCount() const noexcept { return meshIndexCount(*this); }
+
+VoxelWorld::VoxelWorld() : identity_([] {
+	static std::atomic<std::uint64_t> nextIdentity{1};
+	return nextIdentity.fetch_add(1, std::memory_order_relaxed);
+}()) {}
 
 std::int64_t VoxelWorld::floorDiv(std::int64_t value, std::int64_t divisor) noexcept {
 	const std::int64_t quotient = value / divisor;

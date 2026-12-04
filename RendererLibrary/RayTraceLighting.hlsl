@@ -507,6 +507,7 @@ GeodesicTrace TraceGeodesic(float3 origin, float3 direction, float maxDistance)
         position = newPosition;
         velocity = newVelocity;
         travelled += dt;
+        ++step;
         if (travelled >= maxDistance) finished = true;
     }
 
@@ -893,7 +894,8 @@ void TraceLighting(uint3 id : SV_DispatchThreadID)
         colour = lerp(colour, float3(metric, metric, metric), 0.9);
     }
 
-    OutputLighting[pixel] = float4(max(colour * temporalParams.y, 0.0), 1.0);
+    // History stores radiance, so exposure is applied only during presentation.
+    OutputLighting[pixel] = float4(max(colour, 0.0), 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -926,6 +928,6 @@ float3 AcesTonemap(float3 colour)
 float4 CompositePS(FullscreenOutput input) : SV_TARGET
 {
     const float3 hdr = LightingTexture.SampleLevel(LinearSampler, input.uv, 0).rgb;
-    const float3 mapped = AcesTonemap(hdr);
+    const float3 mapped = AcesTonemap(hdr * temporalParams.y);
     return float4(pow(mapped, 1.0 / 2.2), 1.0);
 }

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -152,6 +153,101 @@ std::string hresultMessage(const char* operation, HRESULT result) {
 void debugLog(const std::string& message) {
 	const std::string line = "[D3D11] " + message + "\n";
 	OutputDebugStringA(line.c_str());
+}
+
+// Workers only produce bytecode. Device resources and viewport state stay on
+// the UI thread, and destroying a viewport never waits for a compiler worker.
+struct LightingCompileJob {
+	std::filesystem::path path;
+	std::filesystem::file_time_type modified;
+	std::array<ComPtr<ID3DBlob>, 6> bytecode;
+	std::string error;
+	std::atomic<bool> ready{false};
+};
+
+struct LightingCompileWork {
+	std::shared_ptr<LightingCompileJob> job;
+	HMODULE module{};
+};
+
+DWORD WINAPI compileLightingWorker(void* argument) {
+	HMODULE module = nullptr;
+	{
+		std::unique_ptr<LightingCompileWork> work(static_cast<LightingCompileWork*>(argument));
+		module = work->module;
+		auto& job = *work->job;
+		try {
+			constexpr const char* entries[] = {"GBufferVS", "GBufferPS", "FullscreenVS",
+				"CompositePS", "BuildImportance", "TraceLighting"};
+			constexpr const char* targets[] = {"vs_5_0", "ps_5_0", "vs_5_0",
+				"ps_5_0", "cs_5_0", "cs_5_0"};
+			UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+#ifdef _DEBUG
+			flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
+#else
+			flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
+#endif
+			for (std::size_t index = 0; index < job.bytecode.size(); ++index) {
+				ComPtr<ID3DBlob> diagnostics;
+				const HRESULT result = D3DCompileFromFile(job.path.c_str(), nullptr,
+					D3D_COMPILE_STANDARD_FILE_INCLUDE, entries[index], targets[index],
+					flags, 0, &job.bytecode[index], &diagnostics);
+				if (FAILED(result)) {
+					job.error = diagnostics
+						? static_cast<const char*>(diagnostics->GetBufferPointer())
+						: hresultMessage("Compile ray-tracing shader", result);
+					break;
+				}
+			}
+		} catch (const std::exception& exception) {
+			job.error = exception.what();
+		} catch (...) {
+			job.error = "Unexpected lighting shader compiler failure";
+		}
+		job.ready.store(true, std::memory_order_release);
+	} // Release all C++ objects before potentially unloading this DLL.
+	FreeLibraryAndExitThread(module, 0);
+}
+
+std::shared_ptr<LightingCompileJob> requestLightingCompilation(
+	const std::filesystem::path& path) {
+	static std::mutex cacheMutex;
+	static std::unordered_map<std::wstring, std::shared_ptr<LightingCompileJob>> cache;
+	std::lock_guard<std::mutex> lock(cacheMutex);
+	const auto normalized = std::filesystem::absolute(path).lexically_normal();
+	std::error_code fileError;
+	const auto modified = std::filesystem::last_write_time(normalized, fileError);
+	auto& cached = cache[normalized.wstring()];
+	if (!fileError && cached && cached->modified == modified) return cached;
+	auto job = std::make_shared<LightingCompileJob>();
+	job->path = normalized;
+	job->modified = modified;
+	if (fileError) {
+		job->error = "Could not read RayTraceLighting.hlsl: " + fileError.message();
+		job->ready.store(true, std::memory_order_release);
+		return job;
+	}
+	auto work = std::make_unique<LightingCompileWork>();
+	work->job = job;
+	// Hold a real module reference until the worker has exited, including when
+	// Lua unloads the renderer while compilation is still in progress.
+	if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+		reinterpret_cast<LPCWSTR>(&compileLightingWorker), &work->module)) {
+		job->error = "Could not retain the shader compiler module";
+		job->ready.store(true, std::memory_order_release);
+		return job;
+	}
+	HANDLE thread = CreateThread(nullptr, 0, compileLightingWorker, work.get(), 0, nullptr);
+	if (!thread) {
+		FreeLibrary(work->module);
+		job->error = "Could not start the lighting shader compiler";
+		job->ready.store(true, std::memory_order_release);
+		return job;
+	}
+	work.release();
+	CloseHandle(thread);
+	cached = job;
+	return job;
 }
 
 bool isViewportMinimized(HWND window) {
@@ -345,6 +441,7 @@ struct D3D11Viewport::Impl {
 	// --- Hybrid ray-traced lighting ---------------------------------------
 	LightingSettings lighting;
 	bool lightingShadersReady{};
+	std::shared_ptr<LightingCompileJob> lightingCompilation;
 	bool lightingHistoryValid{};
 	float lightingBudgetScale{1.0f};
 	std::uint64_t lightingFrameIndex{};
@@ -375,6 +472,7 @@ struct D3D11Viewport::Impl {
 	ComPtr<ID3D11ShaderResourceView> sceneSrv;
 	RayScene rayScene;
 	std::uint64_t sceneRevision{std::numeric_limits<std::uint64_t>::max()};
+	std::uint64_t worldIdentity{};
 	float sceneGridScale{};
 
 	ComPtr<ID3D11VertexShader> gbufferVertexShader;
@@ -789,55 +887,20 @@ bool D3D11Viewport::handleResize(int width, int height, std::string& error) {
 }
 
 bool D3D11Viewport::compileLightingShaders(std::string& error) {
-	if (!impl_ || impl_->shaderPath.empty()) {
-		error = "VoxelRenderer.hlsl path is not configured";
+	const auto job = impl_->lightingCompilation;
+	if (!job || !job->ready.load(std::memory_order_acquire)) return true;
+	// Consume the result once, including failures; keep the last working shaders.
+	impl_->lightingCompilation.reset();
+	if (!job->error.empty()) {
+		error = job->error;
 		return false;
 	}
-	const std::filesystem::path rendererShader(impl_->shaderPath);
-	const std::filesystem::path lightingShader =
-		rendererShader.parent_path() / L"RayTraceLighting.hlsl";
-	std::error_code existsError;
-	if (!std::filesystem::exists(lightingShader, existsError)) {
-		error = "RayTraceLighting.hlsl was not found next to VoxelRenderer.hlsl";
-		return false;
-	}
-
-	UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
-#ifdef _DEBUG
-	flags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
-#else
-	flags |= D3DCOMPILE_OPTIMIZATION_LEVEL3;
-#endif
-
-	const auto compileStage = [&](const char* entryPoint, const char* target,
-		ComPtr<ID3DBlob>& bytecode) -> bool {
-		ComPtr<ID3DBlob> diagnostics;
-		const HRESULT result = D3DCompileFromFile(lightingShader.c_str(), nullptr,
-			D3D_COMPILE_STANDARD_FILE_INCLUDE, entryPoint, target, flags, 0,
-			&bytecode, &diagnostics);
-		if (FAILED(result)) {
-			error = diagnostics
-				? static_cast<const char*>(diagnostics->GetBufferPointer())
-				: hresultMessage("Compile ray-tracing shader", result);
-			return false;
-		}
-		return true;
-	};
-
-	ComPtr<ID3DBlob> gbufferVsCode;
-	ComPtr<ID3DBlob> gbufferPsCode;
-	ComPtr<ID3DBlob> fullscreenVsCode;
-	ComPtr<ID3DBlob> compositePsCode;
-	ComPtr<ID3DBlob> importanceCsCode;
-	ComPtr<ID3DBlob> traceCsCode;
-	if (!compileStage("GBufferVS", "vs_5_0", gbufferVsCode)
-		|| !compileStage("GBufferPS", "ps_5_0", gbufferPsCode)
-		|| !compileStage("FullscreenVS", "vs_5_0", fullscreenVsCode)
-		|| !compileStage("CompositePS", "ps_5_0", compositePsCode)
-		|| !compileStage("BuildImportance", "cs_5_0", importanceCsCode)
-		|| !compileStage("TraceLighting", "cs_5_0", traceCsCode)) {
-		return false;
-	}
+	const auto& gbufferVsCode = job->bytecode[0];
+	const auto& gbufferPsCode = job->bytecode[1];
+	const auto& fullscreenVsCode = job->bytecode[2];
+	const auto& compositePsCode = job->bytecode[3];
+	const auto& importanceCsCode = job->bytecode[4];
+	const auto& traceCsCode = job->bytecode[5];
 
 	ComPtr<ID3D11VertexShader> gbufferVertexShader;
 	ComPtr<ID3D11PixelShader> gbufferPixelShader;
@@ -910,6 +973,8 @@ bool D3D11Viewport::compileLightingShaders(std::string& error) {
 	impl_->importanceComputeShader = std::move(importanceComputeShader);
 	impl_->traceComputeShader = std::move(traceComputeShader);
 	impl_->lightingShadersReady = true;
+	impl_->lightingHistoryValid = false;
+	impl_->shaderMessage = "Ray-traced lighting shaders ready.";
 	return true;
 }
 
@@ -1264,16 +1329,11 @@ bool D3D11Viewport::compileShaders(std::string& error) {
 	impl_->geometryShader = std::move(geometryShader);
 	impl_->inputLayout = std::move(inputLayout);
 
-	// The ray-traced lighting pipeline is optional. A missing or uncompilable
-	// RayTraceLighting.hlsl must not take down the raster reference backend.
-	std::string lightingError;
-	if (compileLightingShaders(lightingError)) {
-		debugLog("Ray-traced lighting shaders compiled");
-	} else {
-		impl_->lightingShadersReady = false;
-		impl_->shaderMessage = "Ray-traced lighting unavailable: " + lightingError;
-		debugLog(impl_->shaderMessage);
-	}
+	// Compilation can take seconds. Continue rendering with the last working
+	// lighting pipeline (or the forward renderer on first use) until it finishes.
+	const auto lightingPath = std::filesystem::path(impl_->shaderPath).parent_path()
+		/ L"RayTraceLighting.hlsl";
+	impl_->lightingCompilation = requestLightingCompilation(lightingPath);
 	return true;
 }
 
@@ -1388,6 +1448,21 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		}
 	}
 	std::lock_guard<std::mutex> lock(impl_->mutex);
+	std::string compilationError;
+	if (!compileLightingShaders(compilationError)) {
+		impl_->shaderMessage = "Ray-traced lighting compilation failed: " + compilationError;
+		debugLog(impl_->shaderMessage);
+	}
+	if (impl_->worldIdentity != world.identity()) {
+		// Revisions are local to a world. Invalidate both caches on replacement,
+		// even if an allocator reused its address or the revision is identical.
+		impl_->worldIdentity = world.identity();
+		impl_->gpuMeshes.clear();
+		impl_->gpuBufferBytes = 0;
+		impl_->sceneSrv.Reset();
+		impl_->sceneTexture.Reset();
+		impl_->lightingHistoryValid = false;
+	}
 	const auto frameStart = std::chrono::steady_clock::now();
 	++impl_->frameCounter;
 	RenderStats frameStats = impl_->stats;   // keeps the last GPU result across frames
@@ -1468,7 +1543,9 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 	frameStats.cpuMeshRebuildMs = millisecondsSince(rebuildStart);
 	const int requestedSamples = antiAliasingSamples > 1 ? antiAliasingSamples : 1;
 	// --- Hybrid ray-traced lighting decision -----------------------------
-	const bool lightingRequested = impl_->lighting.enabled && impl_->lightingShadersReady;
+	// The forward shaders and their geometry shader form the wireframe pipeline.
+	const bool lightingRequested = !wireframe && impl_->lighting.enabled
+		&& impl_->lightingShadersReady;
 	bool lightingActive = lightingRequested;
 	if (lightingActive) {
 		std::string lightingError;
@@ -1953,6 +2030,7 @@ bool D3D11Viewport::render(VoxelWorld& world, const CameraState& camera,
 		// 3) Tonemap the HDR result into the swap-chain back buffer.
 		ID3D11RenderTargetView* backTarget = impl_->renderTarget.Get();
 		impl_->context->OMSetRenderTargets(1, &backTarget, nullptr);
+		impl_->context->RSSetState(impl_->rasterizer.Get());
 		impl_->context->IASetInputLayout(nullptr);
 		impl_->context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		impl_->context->GSSetShader(nullptr, nullptr, 0);
@@ -2018,6 +2096,7 @@ void D3D11Viewport::destroy() noexcept {
 	debugLog("Destroying viewport");
 	impl_->initialized = false;
 	impl_->needsResize = false;
+	impl_->lightingCompilation.reset();
 	releaseTargets();
 	impl_->gpuMeshes.clear();
 	impl_->context.Reset();
